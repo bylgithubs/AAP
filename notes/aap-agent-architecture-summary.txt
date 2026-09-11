@@ -1,0 +1,187 @@
+================================================================================
+                    AAP Agent 技术架构 · 精炼总结
+================================================================================
+
+一、两层模型：骨架（代码） + 实例（数据）
+──────────────────────────────────────────────
+
+骨架 = 继承 BaseAgent → 实现抽象方法 get_graph() → 返回 LangGraph CompiledStateGraph
+       骨架定义了执行引擎的 DAG 结构（能不能循环、能不能调子智能体、有哪些节点）
+       骨架的能力边界是硬限制，运行时不可变
+
+实例 = PostgreSQL agents 表的一行记录
+       字段：slug（唯一标识）、backend_id（引用哪个骨架类）、is_subagent（主/子）
+             config_json.context = { system_prompt, tools, skills, subagents,
+                                     mcps, preload_skills, model, ... }
+       实例不决定执行引擎，只给骨架灌料（prompt/工具/子智能体列表/模型选择）
+
+
+二、两种内置骨架
+──────────────────────────────────────────────
+
+1. ChatbotAgent（主 Agent 骨架）
+   backend_id = "ChatbotAgent"
+   核心：create_agent(model, tools, middleware=[...]) 生成标准 agent loop DAG
+   DAG 结构（写死）：
+     START → [调模型] ──→ 模型返回纯文本 → END
+                     └─→ 模型返回 tool_calls → [ToolNode] → 回到 [调模型]
+   middleware 链（按执行顺序，部分条件挂）：
+     SteerMiddleware（强制挂，中断检查）
+     FilesystemMiddleware（强制挂，工作目录隔离）
+     SkillsMiddleware（强制挂，Skill 门控+激活）
+     MemoryMiddleware（条件挂，用户长记忆注入）
+     SubAgentMiddleware（条件挂：context.subagents 非空时挂）
+     SummaryMiddleware（强制挂，长对话压缩）
+     TodoListMiddleware（强制挂，Todo 读写）
+     PatchToolCallsMiddleware（强制挂，tool_call 补丁）
+     ModelRetryMiddleware（强制挂，模型调用重试）
+     ImageInputCompatibilityMiddleware（强制挂，多模态兼容）
+     TokenUsageMiddleware（强制挂，token 统计）
+     ToolApprovalMiddleware（条件挂，敏感工具审批）
+
+2. SubAgentBackend（子 Agent 骨架）
+   backend_id = "SubAgentBackend"
+   核心：同样用 create_agent() 生成 agent loop DAG（有 tool_call 循环）
+   DAG 结构与 ChatbotAgent 类似，但 middleware 链裁剪：
+     - 不挂 SteerMiddleware（子智能体不被 steer）
+     - 不挂 SubAgentMiddleware（子智能体不能再派子智能体，深度上限 1 层）
+     - 不挂 MemoryMiddleware（子智能体无跨 Run 长记忆）
+     - 多一个 ToolFilterMiddleware：硬过滤 present_artifacts /
+       ask_user_question / install_skill / 敏感 backend 工具
+   子智能体有独立 child thread，checkpoint 隔离
+
+
+三、唯一事实源：PostgreSQL
+──────────────────────────────────────────────
+
+所有状态持久化在 PostgreSQL，Redis/ARQ 只做调度通道：
+
+  agents 表           → Agent 实例定义（骨架引用 + 灌料配置）
+  conversations 表    → 对话，绑定 agent_slug
+  agent_runs 表       → Run 记录，绑定 conversation_id + agent_slug
+  agent_run_requests  → 待执行请求队列（FIFO + queue_policy 区分普通/steer）
+  LangGraph checkpoint → state 持久化（messages / todos / tool_results ...）
+
+
+四、队列与调度
+──────────────────────────────────────────────
+
+  请求入队 → agent_run_requests 表 INSERT（status=queued）
+  ARQ Worker（独立 Python 进程 + asyncio 协程）捞 Run：
+    → 按 agent_slug + queue_policy 排序（steer 插队）
+    → 抢占式 lease（120s + 30s 心跳续期），避免多 Worker 重复执行
+    → 执行完标记 status=done / failed / cancelled
+
+  Steer 特殊流程：
+    用户发 steer 请求 → 入队（queue_policy="steer"，不是抢占，只是优先）
+    SteerMiddleware 在 ChatbotAgent 的每次模型调用前检查：
+      队列里是否有本 thread 的 steer 请求待执行？
+      有 → LangGraph jump_to("end") 终止当前 Run
+      下一个 Worker 捞到 steer Run → 带新指令继续对话
+
+
+五、运行链路（一次完整 Run）
+──────────────────────────────────────────────
+
+  前端 POST /api/chat/run {conversation_id, input_message}
+    → 后端建 RunRequest → INSERT agent_run_requests
+    → Worker 捞到 → process_agent_run(run_id)
+      1. 查 agent_runs → 查 conversation → 查 agents(slug)
+      2. resolve_agent_is_subagent(backend_id, is_subagent) 强制校验
+         SubAgentBackend ↔ is_subagent=true 必须一致
+      3. prepare_agent_runtime_context(context)
+         normalize 规则（空/None = 取用户全部可见）：
+           tools / skills / subagents / mcps → 用户全部可见
+           preload_skills → []（不预加载）
+           system_prompt → 基础默认
+      4. sync_agent_context_skills → 合并 Skill 声明的依赖 subagents/mcps
+      5. import backend_id 对应的骨架类 → 骨架(context).get_graph()
+      6. create_agent() 编译 DAG → checkpointer=PostgreSQL → 执行
+      7. graph.astream_events → SSE 流式推给前端
+
+
+六、内置实例（后端启动时 ensure）
+──────────────────────────────────────────────
+
+  default-chatbot      ChatbotAgent    is_default=true   is_subagent=false
+                       config_json={}  ← 空 context → normalize 后用全部可见资源
+                       所以它运行时 context.subagents = 全部内置子智能体
+                       preload_skills=[]  system_prompt=默认基础提示
+
+  web-search           SubAgentBackend  is_subagent=true
+  general-purpose      SubAgentBackend  is_subagent=true
+  research-explorer    SubAgentBackend  is_subagent=true  （深度研究配套）
+  fact-verifier        SubAgentBackend  is_subagent=true  （深度研究配套）
+
+
+七、新增骨架 vs 新增实例
+──────────────────────────────────────────────
+
+  新增骨架（罕见）：
+    继承 BaseAgent → 实现 get_graph() → 注册 backend_id
+    何时需要：你要的 DAG 结构和 create_agent() 生成的 agent loop 不一样
+    例：真线性管道（无 tool_call 循环）、确定性数据管道
+    风险：骨架能力弱（比如无循环）→ 配上去后模型想调 tool_calls 也执行不了
+
+  新增实例（高频）：
+    PostgreSQL agents 表 INSERT
+    slug=唯一标识  backend_id=选骨架类  is_subagent=true/false
+    config_json.context = 灌料（system_prompt / tools / skills / subagents / mcps ...）
+    纯配置，0 行代码，运行时按 slug 查
+
+
+八、Skill 与 MCP 对接
+──────────────────────────────────────────────
+
+  Skill：SKILL.md 声明方法论 + 依赖（tools / subagents / mcps / preload_prompt）
+    SkillsMiddleware 拦截模型的 Skill 激活工具调用
+    → 动态注入 Skill 的 system_prompt + 附加工具 + 依赖子智能体
+
+  MCP：第三方服务暴露 tools（Java/Go/Python 独立项目）
+    在 agents 配置里声明 mcps=[server_slug]
+    prepare_agent_runtime_context 加载 MCP tools
+    SkillsMiddleware 按 Skill 依赖注入
+
+================================================================================
+                              核心一句话
+================================================================================
+
+PostgreSQL 存一切事实（骨架引用 + 实例灌料 + 队列 + checkpoint）；
+ARQ+Redis 只做调度通道；骨架（代码）定 DAG 结构和 middleware 链，
+实例（数据）只灌料不换引擎；agent loop 是执行引擎的通用骨架，
+middleware 链是能力开关（SubAgentMiddleware 挂不挂取决于 context.subagents 空不空）。
+================================================================================
+
+架构优化方向：
+🥇 推荐1：深化 Supervisor-Worker + LangGraph（保持当前方向）
+打分：9.2/10
+
+你的 AAP 架构已经相当成熟了：
+
+PostgreSQL 做唯一事实源（架构不变量 ✅）
+ARQ + Redis 调度（FIFO + Lease 心跳 ✅）
+LangGraph 执行引擎（checkpoint + SSE ✅）
+骨架（代码）+ 实例（数据）两层模型（扩展灵活性 ✅）
+建议演进方向：
+
+显式计划节点：在 Supervisor 前加一个 Plan 节点，输出结构化 JSON 计划，用户可预览/修改后再执行
+Agent Registry & Discovery：当前 subagent 列表是静态配置，可以做成动态发现（Agent 注册到 PostgreSQL → Supervisor 自动感知）
+Human-in-the-Loop 增强：审批中间件已经有了，扩展为"任意节点可暂停→人工干预→继续"
+Generator-Critic 内建：给子 Agent 加 critic_for 字段，声明自动配对
+🥈 推荐2：Plan-and-Execute 模式增强
+打分：8.5/10
+
+在当前 Supervisor-Worker 基础上，让 Supervisor 先输出结构化计划（JSON Schema 约束），再执行。好处：
+
+可审计：每一步计划都存 PostgreSQL
+可缓存：高频任务的计划可以复用
+可干预：用户改完计划再跑
+可观测：前端渲染计划 DAG 可视化
+🥉 推荐3：Dify 2.0 作为轻量场景补充
+打分：7.0/10
+
+不是替代 AAP，而是互补：
+
+让业务人员用 Dify 搭简单的 Agent 工作流（如周报生成、会议纪要整理）
+AAP 继续承载核心业务（需要深度 RAG、文件操作、多 Agent 协作的场景）
+两者通过 API / MCP 互通

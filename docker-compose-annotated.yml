@@ -1,0 +1,664 @@
+# ==================== YAML 锚点：共享环境变量定义 ====================
+# 定义一个名为 api-worker-env 的 YAML 锚点（anchor），用于被 api 和 worker 等服务通过 <<: *api-worker-env 方式引用
+x-api-worker-env: &api-worker-env
+  # 宿主机 IP 地址，默认为空，可通过 .env 文件覆盖
+  HOST_IP: ${HOST_IP:-}
+  # 轻量模式开关，默认 false；设为 true 可跳过部分非核心功能以节省资源
+  LITE_MODE: ${LITE_MODE:-false}
+  # 标记当前运行环境为 Docker 容器内，应用据此调整路径/行为
+  RUNNING_IN_DOCKER: "true"
+  # AAP 应用运行环境，development 表示开发模式
+  AAP_ENV: development
+  # API 密钥派生所需的密钥；? 语法表示必须在 .env 中设置，否则 Compose 启动时会报错退出
+  API_KEY_DERIVATION_SECRET: ${API_KEY_DERIVATION_SECRET:?Set API_KEY_DERIVATION_SECRET in .env [v0.7.2+], or rerun `bash scripts/init.sh`.}
+  # NLTK（自然语言工具包）数据文件在容器内的存放路径
+  NLTK_DATA: /home/aap/nltk_data
+  # RapidOCR 模型文件在容器内的缓存目录
+  RAPIDOCR_MODEL_DIR: /home/aap/.cache/rapidocr/models
+  # ---- 数据库与外部服务连接地址 ----
+  # PostgreSQL 异步连接串：默认使用 postgresql+asyncpg 驱动连接容器内的 postgres 服务
+  POSTGRES_URL: ${POSTGRES_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-aap}}
+  # Redis 连接地址，默认连接容器内的 redis 服务 0 号数据库
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  # Neo4j（图数据库）Bolt 协议连接 URI
+  NEO4J_URI: ${NEO4J_URI:-bolt://graph:7687}
+  # Neo4j 登录用户名
+  NEO4J_USERNAME: ${NEO4J_USERNAME:-neo4j}
+  # Neo4j 登录密码（默认 0123456789，生产环境务必修改）
+  NEO4J_PASSWORD: ${NEO4J_PASSWORD:-0123456789}
+  # Milvus（向量数据库）HTTP 连接地址
+  MILVUS_URI: ${MILVUS_URI:-http://milvus:19530}
+  # Milvus 数据库名，默认为 default
+  MILVUS_DB_NAME: ${MILVUS_DB_NAME:-default}
+  # Milvus 访问令牌，默认为空（单节点部署通常无需）
+  MILVUS_TOKEN: ${MILVUS_TOKEN:-}
+  # MinIO（对象存储，S3 兼容）连接地址
+  MINIO_URI: ${MINIO_URI:-http://minio:9000}
+  # ---- 文档解析相关服务 ----
+  # MinerU（多格式文档解析/结构化抽取）API 地址
+  MINERU_API_URI: ${MINERU_API_URI:-http://mineru-api:30001}
+  # PaddleOCR/PaddleX 视觉文档解析服务地址
+  PADDLEX_URI: ${PADDLEX_URI:-http://paddlex:8080}
+  # ---- Sandbox（代码执行沙箱）相关配置 ----
+  # 沙箱提供者类型：provisioner 表示通过独立的 sandbox-provisioner 服务调度
+  SANDBOX_PROVIDER: ${SANDBOX_PROVIDER:-provisioner}
+  # sandbox-provisioner 服务的访问 URL
+  SANDBOX_PROVISIONER_URL: ${SANDBOX_PROVISIONER_URL:-http://sandbox-provisioner:8002}
+  # sandbox-provisioner 鉴权 Token；必须在 .env 中设置
+  SANDBOX_PROVISIONER_TOKEN: ${SANDBOX_PROVISIONER_TOKEN:?Set SANDBOX_PROVISIONER_TOKEN in .env [v0.7.1+], or rerun `bash scripts/init.sh`.}
+  # 沙箱容器内用户数据的虚拟路径前缀，应用内部会按此路径读写文件
+  SANDBOX_VIRTUAL_PATH_PREFIX: ${SANDBOX_VIRTUAL_PATH_PREFIX:-/home/gem/user-data}
+  # 沙箱内单次代码执行的超时秒数，默认 180 秒
+  SANDBOX_EXEC_TIMEOUT_SECONDS: ${SANDBOX_EXEC_TIMEOUT_SECONDS:-180}
+  # 沙箱执行输出的最大字节数，默认 256KB（262144 字节）
+  SANDBOX_MAX_OUTPUT_BYTES: ${SANDBOX_MAX_OUTPUT_BYTES:-262144}
+  # ---- 模型请求超时配置（秒） ----
+  # 向 Embedding 模型发起请求的超时时间
+  EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-600}
+  # 向 LLM 大模型发起请求的超时时间
+  LLM_TIMEOUT: ${LLM_TIMEOUT:-600}
+  # Tasker 任务执行的默认超时秒数（21600 = 6 小时）
+  TASKER_DEFAULT_TIMEOUT_SECONDS: ${TASKER_DEFAULT_TIMEOUT_SECONDS:-21600}
+  # ---- Agent 运行时配置 ----
+  # 运行取消信号在 Redis 中的 key 生存时间，默认 1800 秒（30 分钟）
+  RUN_CANCEL_KEY_TTL_SECONDS: ${RUN_CANCEL_KEY_TTL_SECONDS:-1800}
+  # 运行事件流（SSE/WebSocket 推送用）在 Redis 中的生存时间，默认 2 小时
+  RUN_EVENTS_STREAM_TTL_SECONDS: ${RUN_EVENTS_STREAM_TTL_SECONDS:-7200}
+  # 就绪探针超时秒数（对模型/外部服务做 readiness 探测时使用）
+  READINESS_PROBE_TIMEOUT_SECONDS: ${READINESS_PROBE_TIMEOUT_SECONDS:-2}
+  # 就绪状态本地缓存的生存时间，默认 1 秒，避免频繁探测
+  READINESS_CACHE_TTL_SECONDS: ${READINESS_CACHE_TTL_SECONDS:-1}
+  # CORS 跨域允许的来源，留空时由应用内部默认策略处理
+  AAP_CORS_ORIGINS: ${AAP_CORS_ORIGINS:-}
+  # 数据集持久化写库的批量大小，默认 1 条；调大可提升写入吞吐
+  AAP_DATASET_PERSIST_BATCH_SIZE: ${AAP_DATASET_PERSIST_BATCH_SIZE:-1}
+  # 技能源码在容器内的挂载目录
+  AAP_SKILL_DATA_DIR: /app/skill-sources
+  # 技能投影/编译产物在容器内的存放目录
+  AAP_SKILL_PROJECTION_DIR: /app/skill-projections
+  # ---- 代理相关环境变量 ----
+  # NO_PROXY（大写）：这些内部主机名不走 HTTP/HTTPS 代理
+  NO_PROXY: localhost,127.0.0.1,milvus,graph,minio,etcd,mineru,paddlex,sandbox-provisioner,api.siliconflow.cn
+  # no_proxy（小写）：某些库只识别小写形式，因此同时设置一份
+  no_proxy: localhost,127.0.0.1,milvus,graph,minio,etcd,mineru,paddlex,sandbox-provisioner,api.siliconflow.cn
+
+# ==================== 服务定义区 ====================
+services:
+  # API 网关/后端 Web 服务，对外暴露 HTTP 接口
+  api:
+    build:
+      # 构建上下文为项目根目录
+      context: .
+      # 使用指定的 Dockerfile 构建镜像
+      dockerfile: docker/api.Dockerfile
+    # 镜像名：格式为 <项目名>-api:<版本号>，COMPOSE_PROJECT_NAME 和 AAP_VERSION 可在 .env 中覆盖
+    image: ${COMPOSE_PROJECT_NAME:-aap}-api:${AAP_VERSION:-0.7.2}
+    # 容器内工作目录
+    working_dir: /app
+    # 以非 root 用户运行，减少容器内提权风险
+    user: "1000:1000"
+    volumes:
+      # 将本地后端源码目录 bind mount 到容器内，方便开发时热重载
+      - ./backend/server:/app/server
+      # 将后端 package 目录 bind mount 到容器内
+      - ./backend/package:/app/package
+      # 绑定挂载：用户线程/对话数据目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/threads
+        target: /app/user-data
+      # 绑定挂载：技能源码目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/skill-sources
+        target: /app/skill-sources
+      # 绑定挂载：技能投影目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/skill-projections
+        target: /app/skill-projections
+      # 测试代码目录（开发调试用）
+      - ./backend/test:/app/test
+      # 后端脚本目录（如数据迁移等）
+      - ./backend/scripts:/app/scripts
+      # sandbox_provisioner 的 Dockerfile / 辅助代码以只读方式挂载，供容器内使用
+      - ./docker/sandbox_provisioner:/app/docker/sandbox_provisioner:ro
+      # 使用命名卷持久化 NLTK 数据，避免每次重建容器都重新下载
+      - nltk_data:/home/aap/nltk_data
+    ports:
+      # 将容器 5050 端口映射到主机（默认）5050 端口
+      - "${AAP_API_PORT:-5050}:5050"
+    networks:
+      # 加入应用内部网络，与其他服务互通
+      - app-network
+    extra_hosts:
+      # 在容器内添加 host.docker.internal 到宿主机 IP 的解析，方便容器访问宿主机服务
+      - "host.docker.internal:host-gateway"
+    env_file:
+      # 从 .env 文件加载额外环境变量（会覆盖 image/服务的默认值）
+      - .env
+    # region api_envs —— API 服务专属的环境变量区，通过 YAML 锚点继承公共配置
+    environment:
+      # 通过 YAML 的 merge key 语法（<<:）将 api-worker-env 锚点中定义的所有公共环境变量合入此处
+      <<: *api-worker-env
+      # API 服务自身的运行时临时文件目录
+      AAP_RUNTIME_DIR: /app/runtime/api
+      # 用户数据目录（与 volumes 中 /app/user-data 对应）
+      AAP_USER_DATA_DIR: /app/user-data
+    # endregion api_envs
+    # 启动命令：使用 uv 运行 uvicorn ASGI 服务器，开启 --reload 实现源码变更自动重启
+    command: uv run --no-sync --no-dev uvicorn server.main:app --host 0.0.0.0 --port 5050 --reload --reload-dir /app/server --reload-dir /app/package --timeout-graceful-shutdown 5
+    # 重启策略：除非手动停止（docker stop / down），否则容器异常退出后自动重启
+    restart: unless-stopped
+    healthcheck:
+      # 健康检查：每 30 秒向 /api/system/ready 接口发起 HTTP 请求，失败则记为不健康
+      test: ["CMD-SHELL", "curl -f http://localhost:5050/api/system/ready || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 8
+      start_period: 180s
+    depends_on:
+      # 依赖关系：postgres 必须健康后 api 才启动
+      postgres:
+        condition: service_healthy
+      # redis 必须健康后 api 才启动
+      redis:
+        condition: service_healthy
+      # minio 必须健康后 api 才启动
+      minio:
+        condition: service_healthy
+      # sandbox-provisioner 必须健康后 api 才启动
+      sandbox-provisioner:
+        condition: service_healthy
+      # storage-migrator 必须执行完毕（状态码 0）后 api 才启动
+      storage-migrator:
+        condition: service_completed_successfully
+
+  # Worker 服务，基于 arq 的异步任务消费者，负责执行后台耗时任务
+  worker:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    # 与 api 共用同一个镜像，只是启动入口不同
+    image: ${COMPOSE_PROJECT_NAME:-aap}-api:${AAP_VERSION:-0.7.2}
+    working_dir: /app
+    user: "1000:1000"
+    volumes:
+      - ./backend/server:/app/server
+      - ./backend/package:/app/package
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/threads
+        target: /app/user-data
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/skill-sources
+        target: /app/skill-sources
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/skill-projections
+        target: /app/skill-projections
+      - ./backend/test:/app/test
+      - ./backend/scripts:/app/scripts
+      - ./docker/sandbox_provisioner:/app/docker/sandbox_provisioner:ro
+      # 将 pyproject.toml 和 uv.lock 挂载进去，以便 worker 能在容器内正确解析依赖
+      - ./backend/pyproject.toml:/app/pyproject.toml
+      - ./backend/uv.lock:/app/uv.lock
+    networks:
+      - app-network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - .env
+    environment:
+      # 同样复用公共环境变量
+      <<: *api-worker-env
+      # Worker 专属的运行时目录
+      AAP_RUNTIME_DIR: /app/runtime/worker
+      AAP_USER_DATA_DIR: /app/user-data
+    # 使用 watchfiles 监视源码变化并自动重启 arq worker，实现开发态热重载
+    command: watchfiles --filter python "arq server.worker_main.WorkerSettings" /app/server /app/package
+    restart: unless-stopped
+    healthcheck:
+      # 通过 arq 自身的 --check 子命令检测 Redis 连接与队列就绪状态
+      test: ["CMD-SHELL", "uv run --no-sync --no-dev arq --check server.worker_main.WorkerSettings"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 180s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      sandbox-provisioner:
+        condition: service_healthy
+      storage-migrator:
+        condition: service_completed_successfully
+
+  # storage-migrator：一次性任务容器，用于把旧版本的本地持久化数据迁移到新的存储结构中
+  storage-migrator:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-aap}-api:${AAP_VERSION:-0.7.2}
+    working_dir: /app
+    # 以 root (0:0) 运行，因为迁移过程可能需要读写一些权限受限的目录
+    user: "0:0"
+    volumes:
+      - ./backend/package:/app/package:ro
+      # 旧版本数据的挂载点（整个 aap 目录）
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap
+        target: /app/legacy-saves
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/threads
+        target: /app/user-data
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/skill-sources
+        target: /app/skill-sources
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/skill-projections
+        target: /app/skill-projections
+      - nltk_data:/home/aap/nltk_data
+    networks:
+      - app-network
+    env_file:
+      - .env
+    environment:
+      <<: *api-worker-env
+      # storage-migrator 专属的运行时目录
+      AAP_RUNTIME_DIR: /app/runtime/storage-migrator
+      # 指向旧版本存储目录，迁移脚本据此读取旧数据
+      AAP_LEGACY_STORAGE_DIR: /app/legacy-saves
+      AAP_USER_DATA_DIR: /app/user-data
+    # 执行 Python 模块 aap.storage_migration，完成后容器正常退出
+    command: uv run --no-sync --no-dev python -m aap.storage_migration
+    # 重启策略：不自动重启，因为它是一次性任务
+    restart: "no"
+    depends_on:
+      # 仅需 postgres 就绪即可（迁移脚本要写库）
+      postgres:
+        condition: service_healthy
+
+  # sandbox-provisioner：沙箱调度服务，按需创建/销毁执行 Agent 代码的容器
+  sandbox-provisioner:
+    build:
+      context: ./docker/sandbox_provisioner
+      dockerfile: Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-aap}-sandbox-provisioner:${AAP_VERSION:-0.7.2}
+    volumes:
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/threads
+        target: /app/user-data
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/aap/skill-projections
+        target: /app/skill-projections
+      # 沙箱服务的主程序代码（以只读方式挂载，方便开发时热更新）
+      - ./docker/sandbox_provisioner/app.py:/app/app.py:ro
+      # 沙箱内部环境配置文件模板
+      - ./docker/sandbox_provisioner/sandbox.env:/app/sandbox.env:ro
+      # 把宿主机 Docker socket 挂载进容器，使 provisioner 能在宿主机上创建/管理沙箱容器
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      # 仅绑定到 127.0.0.1，对外不可直接访问，避免沙箱调度接口暴露到公网
+      - "127.0.0.1:${AAP_SANDBOX_PORT:-8002}:8002"
+    networks:
+      - app-network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # ---- Provisioner 通用配置 ----
+      # 后端类型：docker 或 k8s
+      - PROVISIONER_BACKEND=${SANDBOX_PROVISIONER_BACKEND:-docker}
+      # Provisioner 对外访问的 URL（供回调或外部调用）
+      - PROVISIONER_PUBLIC_URL=${SANDBOX_PROVISIONER_URL:-http://sandbox-provisioner:8002}
+      # 鉴权 Token（必须设置）
+      - SANDBOX_PROVISIONER_TOKEN=${SANDBOX_PROVISIONER_TOKEN:?Set SANDBOX_PROVISIONER_TOKEN in .env}
+      # 沙箱容器所使用的镜像地址
+      - SANDBOX_IMAGE=${SANDBOX_IMAGE:-enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest}
+      # 沙箱容器内代码执行服务的端口
+      - SANDBOX_CONTAINER_PORT=${SANDBOX_CONTAINER_PORT:-8080}
+      # 内存沙箱 URL 模板（用于某些后端类型）
+      - MEMORY_SANDBOX_URL_TEMPLATE=${MEMORY_SANDBOX_URL_TEMPLATE:-http://agent-sandbox:8000}
+      # 等待沙箱容器健康的超时秒数
+      - SANDBOX_HEALTH_TIMEOUT_SECONDS=${SANDBOX_HEALTH_TIMEOUT_SECONDS:-300}
+      # 开发环境 Worker 裸跑时设为 true，跳过同步健康检查，避免 gvisor/vpnkit 断开长 idle TCP 连接
+      - SANDBOX_SKIP_HEALTH_WAIT=${SANDBOX_SKIP_HEALTH_WAIT:-false}
+      # 沙箱空闲（无任务执行）多少秒后自动销毁
+      - SANDBOX_IDLE_TIMEOUT_SECONDS=${SANDBOX_IDLE_TIMEOUT_SECONDS:-120}
+      # 沙箱空闲状态的轮询检查间隔（秒）
+      - SANDBOX_IDLE_CHECK_INTERVAL_SECONDS=${SANDBOX_IDLE_CHECK_INTERVAL_SECONDS:-10}
+      # 沙箱内单次命令执行的超时秒数
+      - SANDBOX_EXEC_TIMEOUT_SECONDS=${SANDBOX_EXEC_TIMEOUT_SECONDS:-180}
+      # ---- HTTP/HTTPS 代理（可选），容器拉沙箱镜像时可能需要 ----
+      - HTTP_PROXY=${SANDBOX_HTTP_PROXY:-}
+      - HTTPS_PROXY=${SANDBOX_HTTPS_PROXY:-}
+      - NO_PROXY=localhost,127.0.0.1,host.docker.internal
+      # ---- Docker 后端特有配置 ----
+      # 为沙箱容器创建的自定义网络前缀
+      - DOCKER_NETWORK_PREFIX=${SANDBOX_DOCKER_NETWORK_PREFIX:-${COMPOSE_PROJECT_NAME:-aap}-sandbox}
+      # 可选：在宿主机上直接指定沙箱用户数据目录的绝对路径（默认为空则由 AAP_STATE_DIR 派生）
+      - DOCKER_USER_DATA_HOST_PATH=${SANDBOX_DOCKER_USER_DATA_HOST_PATH:-}
+      # 可选：在宿主机上直接指定技能投影目录的绝对路径
+      - DOCKER_SKILL_PROJECTIONS_HOST_PATH=${SANDBOX_DOCKER_SKILL_PROJECTIONS_HOST_PATH:-}
+      # 沙箱容器名前缀
+      - DOCKER_SANDBOX_PREFIX=${SANDBOX_DOCKER_SANDBOX_PREFIX:-${COMPOSE_PROJECT_NAME:-aap}-sandbox}
+      # ---- Kubernetes 后端特有配置 ----
+      - K8S_NAMESPACE=${SANDBOX_K8S_NAMESPACE:-aap-know}
+      - NODE_HOST=${SANDBOX_NODE_HOST:-host.docker.internal}
+      - KUBECONFIG_PATH=${KUBECONFIG_PATH:-}
+      - USER_DATA_PVC=${USER_DATA_PVC:-aap-user-data}
+      - SKILLS_PVC=${SKILLS_PVC:-aap-skills}
+    # 启动命令：先确保 docker Python 客户端已安装，再用 uvicorn 启动 FastAPI 服务
+    command: >
+      sh -lc "python -c 'import docker' >/dev/null 2>&1 || pip install --no-cache-dir 'docker>=7.1.0';
+      uvicorn app:app --host 0.0.0.0 --port 8002"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health').read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+    depends_on:
+      # 仅需 storage-migrator 执行完毕（为了保证数据目录准备好）
+      storage-migrator:
+        condition: service_completed_successfully
+
+  # Web 前端开发服务器（Vite），供前端开发调试使用
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+      # 使用 Dockerfile 中名为 development 的构建阶段
+      target: development
+    image: ${COMPOSE_PROJECT_NAME:-aap}-web:${AAP_VERSION:-0.7.2}
+    volumes:
+      # 前端源码热重载所需的 bind mount
+      - ./web/src:/app/src
+      - ./web/public:/app/public
+      - ./web/index.html:/app/index.html
+      - ./web/vite.config.js:/app/vite.config.js
+    ports:
+      - "${AAP_WEB_PORT:-5173}:5173"
+    depends_on:
+      # 前端只依赖后端 api 服务正常启动
+      - api
+    networks:
+      - app-network
+    environment:
+      - NODE_ENV=development
+      # 前端通过容器内的服务名访问后端 API
+      - VITE_API_URL=http://api:5050
+      - VITE_USE_RUNS_API=${VITE_USE_RUNS_API:-false}
+    # 启动 Vite 开发服务器（HMR 热更新）
+    command: pnpm run server
+    restart: unless-stopped
+
+  # ---- Neo4j 图数据库 ----
+  # region neo4j
+  graph:
+    # 使用 Neo4j 5.26.29 社区版镜像
+    image: neo4j:5.26.29
+    ports:
+      # HTTP 管理界面端口，仅绑定到本机
+      - "127.0.0.1:${AAP_NEO4J_HTTP_PORT:-7474}:7474"
+      # Bolt 协议端口（客户端连接用）
+      - "127.0.0.1:${AAP_NEO4J_BOLT_PORT:-7687}:7687"
+    volumes:
+      # 图数据库数据持久化目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/neo4j/data
+        target: /data
+      # Neo4j 日志目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/neo4j/logs
+        target: /var/lib/neo4j/logs
+    healthcheck:
+      # 通过 cypher-shell 执行 RETURN 1; 判断数据库是否就绪
+      test: ["CMD-SHELL", "cypher-shell -a bolt://localhost:7687 -u ${NEO4J_USERNAME:-neo4j} -p ${NEO4J_PASSWORD:-0123456789} 'RETURN 1;' >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    environment:
+      # 设置 Neo4j 初始认证信息，格式为 <用户名>/<密码>
+      - NEO4J_AUTH=${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:-0123456789}
+      # Bolt 协议监听地址（0.0.0.0 表示接受所有网卡的连接）
+      - NEO4J_server_bolt_listen__address=0.0.0.0:7687
+      # HTTP 管理界面监听地址
+      - NEO4J_server_http_listen__address=0.0.0.0:7474
+      # 开启实体嵌入功能
+      - ENTITY_EMBEDDING=true
+    networks:
+      - app-network
+    restart: unless-stopped
+  # endregion neo4j
+
+  # etcd：分布式键值存储，作为 Milvus 的元数据后端
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.5
+    environment:
+      # 自动压缩模式：revision 表示按修订版本号压缩
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      # 保留最近 1000 个修订版本后进行自动压缩，防止历史无限增长
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      # 后端存储配额上限，默认 4GB（4294967296 字节）
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      # 快照触发条件：每累计 50000 次事务生成一次快照
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/milvus/etcd
+        target: /etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 60s
+      timeout: 30s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # MinIO：S3 兼容的对象存储，作为 Milvus 的原始向量数据存储
+  minio:
+    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
+    environment:
+      - MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      - MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+    volumes:
+      # 对象数据持久化目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/milvus/minio
+        target: /minio_data
+      # MinIO 客户端配置文件目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/milvus/minio_config
+        target: /root/.minio
+    # 启动 MinIO 服务：9000 为 API 端口，9001 为 Web Console 端口
+    command: minio server /minio_data --address 0.0.0.0:9000 --console-address 0.0.0.0:9001
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 60s
+      timeout: 30s
+      retries: 5
+      start_period: 30s
+    ports:
+      - "127.0.0.1:${AAP_MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${AAP_MINIO_CONSOLE_PORT:-9001}:9001"
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # Milvus：开源向量数据库（v2.5.6 单节点模式）
+  milvus:
+    image: milvusdb/milvus:v2.5.6
+    command: ["milvus", "run", "standalone"]
+    # 放宽 seccomp 限制，Milvus 的部分系统调用（如 mmap）在默认 seccomp profile 下可能被拒绝
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      # Milvus 连接的 etcd 地址（元数据存储）
+      ETCD_ENDPOINTS: etcd:2379
+      # Milvus 连接的 MinIO 地址（对象存储）
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      # Milvus 日志级别设为 error，减少无关日志噪音
+      MILVUS_LOG_LEVEL: error
+    volumes:
+      # Milvus 数据文件持久化目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/milvus/milvus
+        target: /var/lib/milvus
+      # Milvus 日志目录
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/milvus/logs
+        target: /var/lib/milvus/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 60s
+      start_period: 120s
+      timeout: 30s
+      retries: 5
+    ports:
+      # 19530 是 Milvus Python/Rust 等客户端常用端口
+      - "127.0.0.1:${AAP_MILVUS_PORT:-19530}:19530"
+      # 9091 是 Milvus 健康检查指标端口
+      - "127.0.0.1:${AAP_MILVUS_HEALTH_PORT:-9091}:9091"
+    depends_on:
+      # Milvus 必须先于 etcd 和 minio 启动（但 Compose 只是保证启动顺序，健康检查仍需 Milvus 自己的 healthcheck）
+      - "etcd"
+      - "minio"
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # PostgreSQL 16 主数据库，存储业务数据（对话、技能、用户等）
+  postgres:
+    image: postgres:16
+    ports:
+      - "127.0.0.1:${AAP_POSTGRES_PORT:-5432}:5432"
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-aap}
+      # 设置数据库时区，影响 datetime 字段的读写表现
+      - TZ=${TZ:-Asia/Shanghai}
+    volumes:
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/postgresql
+        target: /var/lib/postgresql/data
+    healthcheck:
+      # pg_isready 是 PostgreSQL 官方提供的就绪检测工具，会等待接受连接
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-aap} || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # Redis 7 内存数据库，用作队列（arq）、缓存、事件流的底层存储
+  redis:
+    image: redis:7.4.10-alpine
+    ports:
+      - "127.0.0.1:${AAP_REDIS_PORT:-6379}:6379"
+    # 开启 append-only file（AOF）持久化，避免容器重启后数据丢失
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/redis
+        target: /data
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # MinerU：开源多格式文档解析服务（PDF/Word/Markdown 等结构化抽取）
+  # 最新版本地址：wget https://gcore.jsdelivr.net/gh/opendatalab/MinerU@master/docker/compose.yaml
+  mineru-api:
+    build:
+      context: .
+      dockerfile: docker/mineru.Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-aap}-mineru:latest
+    # profiles: all 表示该服务默认不启动，需手动指定 --profile all 才会启动
+    profiles:
+      - all
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:${AAP_MINERU_PORT:-30001}:30001"
+    environment:
+      # 模型来源：local 表示模型已打包进镜像，无需联网下载
+      MINERU_MODEL_SOURCE: local
+      # 启用 vLLM V1 API，与 MinerU 内部推理引擎对齐
+      VLLM_USE_V1: "1"
+    entrypoint: mineru-api
+    command:
+      --host 0.0.0.0
+      --port 30001
+      # --allow-public-http-client  # 默认禁用；当绑定到 0.0.0.0 或 :: 时，此选项会重新启用 *-http-client 后端与 server_url，仅在确认无 SSRF 风险时开启。
+      # vllm-engine 相关参数
+      # --gpu-memory-utilization 0.5  # VRAM 紧张时可降低 KV cache 占用比例；持续有问题可再降至 0.4 或更低。
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    ipc: host
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:30001/health || exit 1"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]  # 多卡场景改为 ["0", "1"]
+              capabilities: [gpu]
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # PaddleX：基于 PaddlePaddle 的视觉文档理解/结构化抽取服务
+  paddlex:
+    build:
+      context: .
+      dockerfile: docker/paddlex.Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-aap}-paddlex:latest
+    # 同样在 all profile 下才启动
+    profiles:
+      - all
+    volumes:
+      - type: bind
+        source: ${AAP_STATE_DIR:-./docker/volumes}/paddlex
+        target: /paddlex
+    ports:
+      - "127.0.0.1:${AAP_PADDLEX_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ['0']
+              capabilities: [gpu]
+    networks:
+      - app-network
+    restart: unless-stopped
+
+# ==================== 顶层声明区 ====================
+# 声明命名卷：NLTK 数据卷，api 与 storage-migrator 等服务共享
+volumes:
+  nltk_data:
+
+# 声明自定义网络：所有服务都加入此 bridge 网络，互相通过服务名解析
+networks:
+  app-network:
+    driver: bridge

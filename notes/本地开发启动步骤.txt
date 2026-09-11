@@ -1,0 +1,61 @@
+# === 从 .env 原样复制 ===
+AAP_ENV=development
+JWT_SECRET_KEY=你的密钥（和 .env 里一样）
+API_KEY_DERIVATION_SECRET=你的密钥（和 .env 里一样）
+SANDBOX_PROVISIONER_TOKEN=你的密钥（和 .env 里一样）
+SILICONFLOW_API_KEY=你的 key
+
+# === 数据库/中间件地址：从容器名换成 localhost ===
+POSTGRES_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/aap
+REDIS_URL=redis://localhost:6379/0
+MILVUS_URI=http://localhost:19530
+NEO4J_URI=bolt://localhost:7687
+MINIO_URI=http://localhost:9000
+MINIO_ACCESS_KEY=minioadmin
+MINIO_SECRET_KEY=minioadmin
+
+# === 应用内部路径 ===
+RUNNING_IN_DOCKER=false
+AAP_RUNTIME_DIR=/tmp/aap/runtime/api
+AAP_USER_DATA_DIR=/tmp/aap/user-data
+AAP_SKILL_DATA_DIR=/tmp/aap/skill-sources
+AAP_SKILL_PROJECTION_DIR=/tmp/aap/skill-projections
+
+# === Sandbox ===
+SANDBOX_PROVIDER=provisioner
+SANDBOX_PROVISIONER_URL=http://localhost:8002
+SANDBOX_VIRTUAL_PATH_PREFIX=/home/gem/user-data
+
+# === 其他（按需） ===
+HOST_IP=
+AAP_CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+EMBEDDING_TIMEOUT=600
+LLM_TIMEOUT=600
+NLTK_DATA=/Users/xxx/AAP/backend/.venv/lib/python3.13/site-packages/nltk_data
+
+
+AAP_ENV=development
+JWT_SECRET_KEY=adc2560aaf135474b1b8d67e752fa35d41a83dc3162a487798af2699cb5a0e75
+API_KEY_DERIVATION_SECRET=d32fab6d1afcccedea2907570d14209647cb29e7472b92e68e5c5ed6f750b5b9
+SANDBOX_PROVISIONER_TOKEN=c28e5bc69495b6002ce800ad1feb3dedf4d678ed7f3a2e0a6e44a625824275c2
+SILICONFLOW_API_KEY=sk-rdgdcbjjrsdaiudsspjennauhgxbsqptpfilhqbyclrqgcpy
+POSTGRES_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/aap
+REDIS_URL=redis://localhost:6379/0
+MILVUS_URI=http://localhost:19530
+NEO4J_URI=bolt://localhost:7687
+MINIO_URI=http://localhost:9000
+MINIO_ACCESS_KEY=minioadmin
+MINIO_SECRET_KEY=minioadmin
+RUNNING_IN_DOCKER=false
+AAP_RUNTIME_DIR=/tmp/aap/runtime/api
+AAP_USER_DATA_DIR=/tmp/aap/user-data
+AAP_SKILL_DATA_DIR=/tmp/aap/skill-sources
+AAP_SKILL_PROJECTION_DIR=/tmp/aap/skill-projections
+SANDBOX_PROVIDER=provisioner
+SANDBOX_PROVISIONER_URL=http://localhost:8002
+SANDBOX_VIRTUAL_PATH_PREFIX=/home/gem/user-data
+HOST_IP=
+AAP_CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+EMBEDDING_TIMEOUT=600
+LLM_TIMEOUT=600
+NLTK_DATA=/Users/xxx/AAP/backend/.venv/lib/python3.13/site-packages/nltk_data

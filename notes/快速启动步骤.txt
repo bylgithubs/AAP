@@ -1,0 +1,213 @@
+基于当前仓库（.env 尚未创建、docs 目录为空、Mac 环境），下面给你一份从零到跑起来的完整教程，每步都有明确操作和成功判断标志。
+
+AAP 本地部署教程（Mac / Linux）
+当前仓库版本：v0.7.2（.env.template 里要求 API_KEY_DERIVATION_SECRET 和 SANDBOX_PROVISIONER_TOKEN 必填）
+
+Step 1：准备前置软件
+打开终端，依次确认以下命令可用：
+
+bash
+
+# 检查 Docker Engine + Compose v2
+docker --version          # 期望 Docker Desktop 4.x+ 或 docker-ce 24.x+
+docker compose version    # 期望 Compose v2
+
+# 检查 curl 和 openssl（macOS 自带）
+curl --version            # 任何版本都行
+openssl version           # 用于生成安全密钥
+如果 Docker 没装：去 https://www.docker.com/products/docker-desktop/ 下载安装。Mac 用户确保 Docker Desktop 的 Settings → Resources 分配到 8GB 内存以上（Milvus 比较吃内存，不够的话后面用轻量模式）。
+
+判断成功标志：docker compose version 有输出即可。
+
+Step 2：获取并进入项目目录
+如果你还没 clone：
+
+bash
+
+git clone --branch v0.7.2 --depth 1 https://github.com/xerrors/AAP.git
+cd AAP
+如果你已经 clone 了：直接 cd 到项目根目录即可。
+
+Step 3：生成 .env 文件（核心配置）
+有两种方式，推荐用官方初始化脚本（会校验安全密钥并自动拉镜像）。
+
+方式 A：交互式初始化脚本（推荐）
+bash
+
+./scripts/init.sh
+脚本会依次交互式询问以下内容（直接回车则自动生成）：
+
+询问项	示例	说明
+SILICONFLOW_API_KEY（必填）	sk-rdgdcbjjrsdaiudsspjennauhgxbsqptpfilhqbyclrqgcpy	去 https://cloud.siliconflow.cn/i/Eo5yTHGJ 免费注册获取
+Web Search（可选）	1 / 2 / 回车跳过	1=豆包联网搜索，2=Tavily
+JWT_SECRET_KEY	直接回车让脚本自动生成	≥32 字符
+API_KEY_DERIVATION_SECRET	直接回车让脚本自动生成	≥32 字符，且不能和上面的相同
+AAP_INSTANCE_ID	回车自动生成	如 instance-a1b2c3d4
+SANDBOX_PROVISIONER_TOKEN	回车自动生成	≥32 字符，也不能和前两个相同
+判断成功标志：
+
+脚本最后打印 🎉 Initialization complete!
+项目根目录出现 .env 文件（权限 600）
+脚本自动拉完所有镜像（国内走 daocloud 镜像加速）
+方式 B：手动复制模板 + 填写
+bash
+
+cp .env.template .env
+chmod 600 .env
+然后编辑 .env，必须填完以下 4 项才能启动：
+
+bash
+
+# 必填 1：大模型 API Key（硅基流动）
+SILICONFLOW_API_KEY=你的API_KEY
+
+# 必填 2：JWT 签名密钥，用 openssl 生成
+JWT_SECRET_KEY=$(openssl rand -hex 32)
+
+# 必填 3：API Key 派生密钥，必须独立于上一个
+API_KEY_DERIVATION_SECRET=$(openssl rand -hex 32)
+
+# 必填 4：沙盒 provisioner 令牌，必须独立于前两个
+SANDBOX_PROVISIONER_TOKEN=$(openssl rand -hex 32)
+可选：同时填 NEO4J_PASSWORD、POSTGRES_PASSWORD、MINIO_ACCESS_KEY/MINIO_SECRET_KEY（改默认值更安全，但 dev 模式不改也能跑）。
+
+验证 .env 正确性（两种方式都要做）
+bash
+
+./scripts/init.sh --validate-security-env
+# 期望输出：无错误信息（有错误就按提示修改 .env 里的密钥）
+Step 4：拉取 Docker 镜像（如果 Step 3 用了 init.sh 可跳过）
+手动拉的话，国内建议用项目内置的加速脚本：
+
+bash
+
+bash scripts/pull_image.sh python:3.13-slim
+bash scripts/pull_image.sh node:24-slim
+bash scripts/pull_image.sh node:24-alpine
+bash scripts/pull_image.sh milvusdb/milvus:v2.5.6
+bash scripts/pull_image.sh neo4j:5.26.29
+bash scripts/pull_image.sh minio/minio:RELEASE.2023-03-20T20-16-18Z
+bash scripts/pull_image.sh quay.io/coreos/etcd:v3.5.5
+bash scripts/pull_image.sh postgres:16
+bash scripts/pull_image.sh redis:7.4.10-alpine
+docker pull nginx:alpine  # 无加速直接拉
+
+# 沙盒镜像（火山引擎，daocloud 加速不到）
+docker pull enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
+判断成功标志：docker images | grep -E "python|node|milvus|neo4j|postgres|redis|minio|etcd|sandbox" 都能看到。
+
+Step 5：启动服务
+方式 A：完整模式（推荐，Milvus + Neo4j + 全部能力）
+bash
+
+docker compose up --build -d
+这条命令会：
+
+基于 backend/package/pyproject.toml 和 web/package.json 构建 aap-api 和 aap-web 镜像
+依次启动所有依赖服务（健康检查机制保证顺序：etcd → minio → milvus，postgres → redis → minio → sandbox-provisioner → storage-migrator → api/worker → web）
+方式 B：轻量模式（内存不够或暂时不需要知识库/图谱）
+bash
+
+make up-lite
+# 等价于：LITE_MODE=true docker compose up -d postgres redis minio api worker web
+轻量模式跳过 Milvus、etcd、Neo4j、MinerU、PaddleX 这些重依赖，只保留认证、智能体、聊天、非知识类 Skills、MCP、模型、工作区和系统管理。Mac 如果只有 8GB 内存，推荐先用这个。
+
+常见坑
+报错	原因	解决
+missing required keys: ['api_key_derivation_secret']	.env 里密钥没填	用 Step 3 的 openssl rand -hex 32 重生成
+sandbox-provisioner 启动失败	宿主机没装 Docker Desktop	装 Docker Desktop，Mac 上自动映射 /var/run/docker.sock
+Milvus 长时间 healthycheck 失败	Mac 内存不够 / 首次拉模型	等 5-10 分钟，或换 LITE_MODE
+Step 6：等待所有服务就绪
+bash
+
+# 持续监控状态
+docker compose ps
+
+# 循环等待 API 就绪（返回 status: ready）
+until curl --fail http://localhost:5050/api/system/ready; do sleep 5; done
+echo "✅ API is ready!"
+完整模式首次启动约 5-10 分钟（Milvus 初始化比较慢）。所有服务变成 healthy 后才算真的 OK。
+
+所有服务 expected status：
+
+text
+
+
+
+NAME                    STATUS
+graph (neo4j)           healthy
+etcd                    healthy
+minio                   healthy
+milvus                  healthy
+postgres                healthy
+redis                   healthy
+sandbox-provisioner     healthy
+storage-migrator        exited (0)  ← 迁移是一次性任务，完成就退出
+api-dev                 healthy
+worker-dev              healthy
+web-dev                 running
+Step 7：初始化超级管理员
+有两种方式：
+
+方式 A：用 Makefile seed 脚本
+bash
+
+make seed
+# 或：docker compose exec api uv run python scripts/seed_initial_users.py
+脚本会输出超级管理员的用户名和密码，记下来。
+
+方式 B：网页端首次初始化（如果没 seed）
+浏览器访问 http://localhost:5173 ，页面会弹出初始化表单，填完即可。
+
+Step 8：访问服务
+服务	地址	用途
+前端	http://localhost:5173	主界面，智能体对话、知识库管理、Dashboard
+API 文档	http://localhost:5050/docs	Swagger UI，可直接调 API
+MinIO 控制台	http://localhost:9001	对象存储管理（默认账号 minioadmin / minioadmin）
+Neo4j Browser	http://localhost:7474	知识图谱探索（默认 neo4j / 0123456789）
+Step 9（可选）：日常管理命令
+bash
+
+# 查看日志
+docker compose logs -f api-dev          # API 服务
+docker compose logs -f worker-dev       # Worker 异步任务
+docker compose logs -f sandbox-provisioner
+
+# 停止所有服务
+make down                                # docker compose down
+
+# 重置环境（清数据后重启）⚠️ 会丢失 docker/volumes 下所有数据
+make reset
+
+# 重新 seed 管理员
+make seed
+
+# 代码修改后自动热重载（dev 模式已开启，不需要重启服务）
+# backend/server、backend/package、web/src 的改动会自动生效
+
+# 运行单元测试（不依赖 docker 服务）
+make test
+完整流程图
+text
+
+
+
+前置软件 (Docker Desktop)
+    ↓
+clone 项目
+    ↓
+./scripts/init.sh ──→ .env 文件（含 4 个 ≥32 字符密钥 + API Key）
+    ↓
+docker compose up --build -d  ──→ 等待所有 healthy
+    ↓
+curl http://localhost:5050/api/system/ready  ──→ {"status":"ready"}
+    ↓
+make seed ──→ 拿到超级管理员密码
+    ↓
+浏览器打开 http://localhost:5173 ──→ 登录使用 ✅
+快速一行搞定（如果你已经 clone 了）
+bash
+
+cd /你的项目路径 && ./scripts/init.sh && docker compose up --build -d && \
+until curl --fail http://localhost:5050/api/system/ready > /dev/null 2>&1; do sleep 5; done && \
+make seed && echo "✅ 打开 http://localhost:5173 开始使用"

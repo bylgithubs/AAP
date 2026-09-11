@@ -1,0 +1,478 @@
+================================================================================
+AAP 后端启动流程详解（文本树 + 源码 + 注释）
+================================================================================
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ PART 0  总体启动阶段划分                                                      │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+[Phase 0] 进程入口解析（Python 解释器加载模块）
+  │
+  ├── api 进程:    python → uvicorn → server.main
+  ├── worker 进程: watchfiles → arq → server.worker_main
+  └── migrator:    python -m aap.storage_migration
+  │
+[Phase 1] 模块顶层代码执行（import 即执行）
+  │
+  ├── Windows 事件循环补丁
+  ├── setup_logging() 日志初始化
+  ├── FastAPI() App 构建（仅框架装配，不碰业务资源）
+  ├── app.include_router() 挂载 24 个路由模块
+  ├── app.add_middleware() 挂 3 层中间件
+  └── routers/__init__.py 按 LITE_MODE 条件导入知识路由
+  │
+[Phase 2] lifespan._startup() 生命周期启动（第一个请求之前）
+  │
+  ├── security_secrets        AuthUtils.require_security_secrets
+  ├── pg_manager.initialize() 读取 POSTGRES_URL → 建 async engine + pool
+  ├── pg_manager.require_current_schema() 版本号校验
+  ├── ensure_options_in_db()  幂等同步配置 schema 到 DB
+  ├── builtin_mcp_servers     ensure_builtin_mcp_servers_in_db
+  ├── builtin_skills          init_builtin_skills
+  ├── default_agents          ensure_default_agent / subagents / deep_research
+  ├── model_providers         ensure_builtin_model_providers_in_db
+  ├── model_cache             rebuild() 进程内缓存
+  ├── knowledge_base          (LITE_MODE 跳过) Milvus + Neo4j
+  ├── redis ping              run 队列预热
+  ├── sandbox_provider        init_sandbox_provider
+  ├── tasker.start()          ARQ reconciliation 后台
+  └── ✅ startup_complete = True
+  │
+[Phase 3] 正常运行（uvicorn accept → 中间件链 → 路由 → service → pg_manager/redis）
+  │
+[Phase 4] lifespan shutdown（SIGTERM / SIGINT）
+  │
+  ├── tasker.shutdown
+  ├── shutdown_sandbox_provider
+  ├── close_queue_clients
+  ├── close neo4j（非 LITE 才关）
+  └── pg_manager.close
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ PART 1  Phase 0 — 进程入口                                                    │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+### api 进程（docker-compose.yml `uvicorn server.main:app`）
+
+  uvicorn server.main:app \
+    --host 0.0.0.0 --port 5050 \
+    --reload --reload-dir /app/server --reload-dir /app/package
+
+
+### worker 进程（docker-compose.yml）
+
+  watchfiles "arq server.worker_main.WorkerSettings" /app/server /app/package
+
+
+### migrator 进程（docker-compose.yml）
+
+  uv run python -m aap.storage_migration   # 跑完即退
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ PART 2  Phase 1 — 模块顶层代码执行                                              │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+═══════════════════════════════════════════════════════════════════════════════
+2.1 server/main.py（api 入口模块 import 即执行）
+═══════════════════════════════════════════════════════════════════════════════
+
+  # —— main.py:1-12 ——
+  import asyncio, os, sys
+
+  # Windows 平台补丁：psycopg 异步驱动不支持 Windows 默认的 ProactorEventLoop，
+  # 换成兼容的 SelectorEventLoop。这段必须放在所有业务 import 之前。
+  if sys.platform == "win32":
+      sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+      asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+  # —— main.py:28-29 ——
+  setup_logging()  # 初始化 logging 格式：时间戳 / 模块 / 级别 / 消息
+
+  # —— main.py:31-36 ——
+  # 登录暴力破解防护的内存常量 + CORS 常量
+  RATE_LIMIT_MAX_ATTEMPTS = 10
+  RATE_LIMIT_WINDOW_SECONDS = 60
+  DEFAULT_DEVELOPMENT_CORS_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
+
+  # —— main.py:38-40 ——
+  # 内存态的登录尝试计数器（asyncio.Lock 保护）
+  _login_attempts: defaultdict[str, deque[float]] = defaultdict(deque)
+  _attempt_lock = asyncio.Lock()
+
+  # —— main.py:43-53 ——
+  def _parse_cors_origins() -> list[str]:
+      """读 env AAP_CORS_ORIGINS；没配就看 AAP_ENV=production 还是 development。"""
+      value = os.getenv("AAP_CORS_ORIGINS")
+      origins = [origin.strip() for origin in (value or "").split(",") if origin.strip()]
+      if origins:
+          return origins
+      environment = (os.getenv("AAP_ENV") or "development").strip().lower()
+      if environment in {"production", "prod"}:
+          return []            # production 默认严格，允许手动配
+      return list(DEFAULT_DEVELOPMENT_CORS_ORIGINS)
+
+  # —— main.py:75 ——
+  app = FastAPI(lifespan=lifespan)
+  #           │      │
+  #           │      └── 把下方 Phase 2 的 _startup/_shutdown 挂到生命周期
+  #           └── 只是构造 Python 对象，此时还没连接任何外部资源
+
+  # —— main.py:77 ——
+  app.include_router(router, prefix="/api")
+  #                   │
+  #                   └── 来自 server/routers/__init__.py（见下方）
+
+  # —— main.py:80-83 ——
+  app.add_middleware(
+      CORSMiddleware,
+      **_build_cors_options(),   # 用上面 _parse_cors_origins() 构造 dict
+  )
+
+  # —— main.py:132 ——
+  app.add_middleware(AccessLogMiddleware)          # 每个请求记耗时
+
+  # —— main.py:135 ——
+  app.add_middleware(LoginRateLimitMiddleware)     # /api/auth/token POST 限流
+
+
+═══════════════════════════════════════════════════════════════════════════════
+2.2 server/routers/__init__.py（路由统一装配）
+═══════════════════════════════════════════════════════════════════════════════
+
+  # —— routers/__init__.py:1-64 ——
+  router = APIRouter()
+
+  # 基础系统路由（任何模式都挂）
+  router.include_router(system)              # /api/system/*    健康检查 / 配置
+  router.include_router(auth)                # /api/auth/*      登录 / 刷新 token
+  router.include_router(agent_router)        # /api/agent/*     Agent CRUD + 运行
+  router.include_router(chat)                # /api/chat/*      对话线程 + 消息
+  router.include_router(projects)            # /api/projects*
+  # ... 共 22 个
+
+  # —— 知识路由（LITE_MODE 下整个模块不导入、不挂路由）——
+  if _KNOWLEDGE_ENABLED:                     # knowledge_capability_enabled() = not lite_mode
+      router.include_router(knowledge)       # /api/knowledge/*
+      router.include_router(graph)          # /api/graph/*
+      router.include_router(evaluation)      # /api/evaluation/*
+      # ... 共 6 个
+
+  ★ 注意：这一步只是把 FastAPI 的路由表填好。它不触发数据库连接、
+    不连 Redis、不建 Milvus client——这些全都在 Phase 2 lifespan 里。
+
+
+═══════════════════════════════════════════════════════════════════════════════
+2.3 server/worker_main.py（worker 模块 import 即执行）
+═══════════════════════════════════════════════════════════════════════════════
+
+  # —— worker_main.py:1-15 ——
+  # 跟 main.py 一样的 Windows 补丁（必须最顶层）
+  if sys.platform == "win32":
+      sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+      asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+  from aap.services.run_worker import WorkerSettings
+
+  __all__ = ["WorkerSettings"]   # 暴露给 arq 框架反射读取
+
+  ★ arq 框架看到 `arq server.worker_main.WorkerSettings`，
+    就会 import server.worker_main，然后取 WorkerSettings 类属性启动。
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ PART 3  Phase 2 — lifespan._startup()（api 进程，server/utils/lifespan.py）    │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+FastAPI 在第一个请求进入前自动调用 lifespan(app)（见 main.py:75）。
+
+═══════════════════════════════════════════════════════════════════════════════
+3.1 生命周期框架
+═══════════════════════════════════════════════════════════════════════════════
+
+  # —— lifespan.py:223-240 ——
+  @asynccontextmanager
+  async def lifespan(app: FastAPI):
+      """Async context manager：yield 之前是 startup，yield 之后是 shutdown。"""
+      app.state.startup_complete = False
+      app.state.startup_components = {}
+
+      try:
+          await _startup(app)    # ↓ 下面所有组件都在这里
+          yield                   # 此时 uvicorn 才开始 accept 请求
+      finally:
+          # 无论 startup 失败还是正常退出，都走 shutdown
+          await _shutdown_component("tasker", tasker.shutdown)
+          await _shutdown_component("sandbox_provider", shutdown_sandbox_provider)
+          await _shutdown_component("queue_clients", close_queue_clients)
+          if not lite_mode:
+              await _shutdown_component("neo4j", _close_neo4j_connection)
+          await _shutdown_component("postgres", pg_manager.close)
+
+
+═══════════════════════════════════════════════════════════════════════════════
+3.2 通用启动组件包装器
+═══════════════════════════════════════════════════════════════════════════════
+
+  # —— lifespan.py:27-51 ——
+  async def _initialize_startup_component(app, *, name, required, operation):
+      """每个启动组件统一过这一层：
+         - try 执行 operation（支持 sync / async）
+         - 结果写 app.state.startup_components[name]
+         - 失败且 required=True → 抛 RequiredStartupComponentError → 让 startup 终止
+         - 失败且 required=False → 记录 error 但继续走
+         这个 dict 就是 /api/system/ready readiness probe 的数据源。"""
+      try:
+          result = operation()
+          if inspect.isawaitable(result):
+              await result
+      except Exception as exc:
+          app.state.startup_components[name] = {
+              "status": "error", "required": required, "code": type(exc).__name__
+          }
+          if required:
+              raise RequiredStartupComponentError(name, code)
+      else:
+          app.state.startup_components[name] = {"status": "ok", "required": required}
+
+
+═══════════════════════════════════════════════════════════════════════════════
+3.3 每个启动组件详解（lifespan.py:54-201）
+═══════════════════════════════════════════════════════════════════════════════
+
+  async def _startup(app: FastAPI) -> None:
+
+      # ── 组件 ① security_secrets【必需】──
+      # 启动的第一道门：没有 JWT_SECRET_KEY 和 API_KEY_DERIVATION_SECRET 就拒绝启动。
+      # 这是"安全早失败"的硬门槛，放在任何数据库连接之前，
+      # 避免"半启动半泄露"。
+      await _initialize_startup_component(
+          app, name="security_secrets", required=True,
+          operation=AuthUtils.require_security_secrets,
+      )
+      # require_security_secrets 内部：
+      #   _get_jwt_secret_key()                直接读 os.getenv("JWT_SECRET_KEY")
+      #   _validate_configured_security_secrets(required_names=SECURITY_SECRET_NAMES)
+      #       SECURITY_SECRET_NAMES = ["JWT_SECRET_KEY", "API_KEY_DERIVATION_SECRET"]
+
+      # ── 组件 ② PostgreSQL 初始化【必需】──
+      # pg_manager 是全局单例（metaclass=SingletonMeta）。
+      # initialize() 读 os.getenv("POSTGRES_URL")，创建 async engine + connection pool。
+      # require_current_schema() 查 aap_schema_migrations 表，版本号必须匹配业务代码。
+      # —— Schema 只由 storage-migrator 改，api 进程只读校验 ——
+      pg_manager.initialize()
+      await pg_manager.require_current_schema(include_knowledge=not lite_mode)
+
+      # ── 组件 ③ 配置项同步到 DB【必需】──
+      # ensure_options_in_db 幂等：遍历代码里 OPTION_DEFINITIONS，
+      # 把新的 Option field 插入 DB ConfigOption 表，保留管理员改过的 value。
+      # 用 pg_advisory_xact_lock 防并发重复写。
+      async with pg_manager.get_async_session_context() as session:
+          await ensure_options_in_db(session)
+          await session.commit()
+      await invalidate_option_cache(system_options.key)   # Redis 缓存失效
+
+      # ── 组件 ④ builtin_mcp_servers【可选】──
+      # 内置 MCP 服务（filesystem / git 等）写 DB，失败不阻塞启动。
+      await _initialize_startup_component(
+          app, name="builtin_mcp_servers", required=False,
+          operation=ensure_builtin_mcp_servers_in_db,
+      )
+
+      # ── 组件 ⑤ builtin_skills【必需】──
+      # deep-research、image-gen 等内置 Skill 注册到 DB。
+      await _initialize_startup_component(
+          app, name="builtin_skills", required=True,
+          operation=initialize_builtin_skills,
+      )
+
+      # ── 组件 ⑥ default_agents【必需】──
+      # 首次启动时，DB 里必须至少有：主 Agent + general-purpose 子 Agent +
+      # web-search 子 Agent + deep-research Agent。
+      # ensure_* 是幂等的（upsert 语义），重启不会重复创建。
+      await _initialize_startup_component(
+          app, name="default_agents", required=True,
+          operation=initialize_default_agents,
+      )
+
+      # ── 组件 ⑦ model_providers【必需】──
+      # 内置模型供应商（SiliconFlow、Ollama 等）写入 DB。
+      await _initialize_startup_component(
+          app, name="model_providers", required=True,
+          operation=initialize_model_providers,
+      )
+
+      # ── 组件 ⑧ model_cache【必需】──
+      # 从 DB 把所有供应商 + 可用模型列表拉出来，rebuild 进进程内 dict。
+      # 运行时选模型只读这个 cache，不查 DB。
+      await _initialize_startup_component(
+          app, name="model_cache", required=True,
+          operation=initialize_model_cache,
+      )
+
+      # ── 组件 ⑨ knowledge_base【LITE_MODE 下跳过】──
+      # Milvus + Neo4j 连接，初始化集合 + 索引。
+      # LITE_MODE 是 env 开关，设了就整段跳过。
+      if lite_mode:
+          app.state.startup_components["knowledge_base"] = {
+              "status": "skipped", "required": False, "code": "lite_mode"
+          }
+      else:
+          await _initialize_startup_component(
+              app, name="knowledge_base", required=True,
+              operation=knowledge_base.initialize,
+          )
+
+      # ── 组件 ⑩ Redis 预热（run 队列）──
+      # get_redis_client() 懒加载创建 async redis client，ping 一下确认活着。
+      # 失败只 warning（docker-compose 有 healthcheck 保证顺序）。
+      try:
+          redis = await get_redis_client()
+          await redis.ping()
+      except Exception as e:
+          logger.warning(f"Run queue redis unavailable on startup: {e}")
+
+      # ── 组件 ⑪ sandbox_provider【必需】──
+      # 读 SANDBOX_PROVISIONER_URL env，做 provisioner 健康检查。
+      # 失败就不让进流量（Agent 运行没法放代码沙箱）。
+      await _initialize_startup_component(
+          app, name="sandbox_provider", required=True,
+          operation=init_sandbox_provider,
+      )
+
+      # ── 组件 ⑫ tasker.start() ──
+      # ARQ reconciliation 后台任务，负责扫描"卡在 running 太久"的 job 并修正状态。
+      await tasker.start()
+
+      # ── 完成 ──
+      app.state.startup_complete = True
+      logger.info("AAP backend startup complete")
+
+
+═══════════════════════════════════════════════════════════════════════════════
+3.4 WorkerSettings（aap/services/run_worker.py:1471）
+═══════════════════════════════════════════════════════════════════════════════
+
+  class WorkerSettings:
+      # ── 任务注册 ──
+      functions = [process_agent_run]          # 只干一件事：执行 Agent 运行图
+
+      # ── 重试与超时 ──
+      max_tries = 2                             # 失败最多重试 2 次
+      retry_jobs = True
+      job_timeout = int(os.getenv("AAP_JOB_TIMEOUT_SECONDS", "3600"))
+                      # 默认 1h，超长图谱构建场景需调大
+
+      # ── 启动钩子（arq 框架自动调用）──
+      on_startup = _worker_startup
+      #   pg_manager.initialize()
+      #   pg_manager.require_current_schema()
+      #   get_async_redis_client()              # 连队列 Redis
+      #   ensure_builtin_model_providers_in_db() + model_cache.rebuild()
+      #   ★ 注意：worker 的 startup 是 api 的精简版
+      #     没有 knowledge_base、sandbox_provider（worker 不直接放沙箱）
+
+      # ── 关闭钩子 ──
+      on_shutdown = _worker_shutdown
+      #   close_queue_clients()
+      #   pg_manager.close()
+
+      # ── Redis 地址 ──
+      redis_settings = get_arq_redis_settings()  # 从 REDIS_URL env 构造
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ PART 4  完整时序图（文本）                                                     │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+  docker compose up
+  │
+  ├── [0] healthcheck 等待 postgres / redis / etcd / minio / neo4j / sandbox-provisioner 全绿
+  │
+  ├── [1] storage-migrator 容器启动（只跑一次就退出）
+  │       python -m aap.storage_migration
+  │       ├── pg_manager.initialize()
+  │       ├── async with pg_manager.schema_migration_lock():   ← pg_advisory_lock 排它
+  │       │     ├── create_schema_version_table()
+  │       │     ├── create_business_tables()       （首次启动时）
+  │       │     ├── ensure_business_schema()        （增量 ALTER TABLE）
+  │       │     ├── create_knowledge_tables()        （非 LITE_MODE）
+  │       │     ├── ensure_knowledge_schema()
+  │       │     ├── setup_langgraph_checkpointer()
+  │       │     ├── ensure_options_in_db()
+  │       │     └── migrate_system_options()
+  │       └── pg_manager.close()
+  │
+  ├── [2] api 容器启动（uvicorn）
+  │       [模块加载期]
+  │         ├── WindowsSelectorEventLoopPolicy（仅 win32）
+  │         ├── setup_logging()
+  │         ├── FastAPI(lifespan=lifespan)
+  │         ├── app.include_router(router, "/api")   ← 22+6 个路由按 LITE_MODE 装配
+  │         └── app.add_middleware(CORS / AccessLog / LoginRateLimit)
+  │       [lifespan._startup]
+  │         ├── security_secrets              require=True  ← env 没配直接抛
+  │         ├── pg_manager.initialize()        读 POSTGRES_URL → engine+pool
+  │         ├── require_current_schema()       版本号≠2 → 抛
+  │         ├── ensure_options_in_db()         幂等同步 ConfigOption 表
+  │         ├── builtin_mcp_servers            require=False
+  │         ├── builtin_skills                 require=True
+  │         ├── default_agents                 require=True
+  │         ├── model_providers                require=True
+  │         ├── model_cache                    require=True  rebuild()
+  │         ├── knowledge_base                 LITE_MODE? skip : require=True
+  │         ├── redis.ping()                   run 队列预热
+  │         ├── sandbox_provider               require=True  health check
+  │         ├── tasker.start()                 ARQ reconciliation
+  │         └── ✅ yield                        uvicorn 开始 accept 请求
+  │
+  ├── [3] worker 容器启动（watchfiles + arq）
+  │       [模块加载期]
+  │         └── WindowsSelectorEventLoopPolicy → import WorkerSettings
+  │       [WorkerSettings.on_startup]
+  │         ├── pg_manager.initialize()
+  │         ├── require_current_schema()
+  │         ├── get_async_redis_client()       ← 队列 Redis
+  │         ├── ensure_builtin_model_providers_in_db() + model_cache.rebuild()
+  │         └── 进入循环消费 Redis 队列
+  │       [收到 job] → process_agent_run(ctx, ...) → LangGraph 执行 → 写 DB
+  │
+  └── [4] web 前端容器（pnpm dev server :5173）
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ PART 5  关键设计要点速记                                                       │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+  ┌──────────────────────┬──────────────────────────────────────────────┐
+  │ 要点                  │ 做法                                        │
+  ├──────────────────────┼──────────────────────────────────────────────┤
+  │ 启动硬门槛            │ security_secrets 是第一组件，任何后续组件    │
+  │                      │ 都依赖它。env 没配直接抛 RequiredStartupError│
+  ├──────────────────────┼──────────────────────────────────────────────┤
+  │ Schema 单一写入方     │ 只有 storage-migrator 能改表结构            │
+  │                      │ api/worker 只读校验版本号                    │
+  ├──────────────────────┼──────────────────────────────────────────────┤
+  │ 配置幂等同步          │ ensure_options_in_db 用 pg_advisory_xact_lock│
+  │                      │ 防并发，保留 DB 里已有 value                  │
+  ├──────────────────────┼──────────────────────────────────────────────┤
+  │ 启动状态暴露          │ 每个组件的 ok/error/skipped 存               │
+  │                      │ app.state.startup_components                  │
+  │                      │ /api/system/ready 直接读这个 dict              │
+  ├──────────────────────┼──────────────────────────────────────────────┤
+  │ shutdown 兜底         │ lifespan 是 @asynccontextmanager            │
+  │                      │ 无论 startup 成功/失败都进 finally 清理       │
+  ├──────────────────────┼──────────────────────────────────────────────┤
+  │ worker 精简版         │ worker 不连 sandbox、不连 knowledge_base      │
+  │                      │ （LITE_MODE 也不跳过）——它是纯计算节点         │
+  ├──────────────────────┼──────────────────────────────────────────────┤
+  │ 热重载                │ watchfiles 监听 /app/server /app/package     │
+  │                      │ uvicorn 也监听这两个目录                      │
+  └──────────────────────┴──────────────────────────────────────────────┘
+
+
+================================================================================
+END OF FILE
+================================================================================

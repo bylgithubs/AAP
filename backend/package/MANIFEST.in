@@ -1,0 +1,3 @@
+recursive-include aap/config/static *.txt *.yaml
+recursive-include aap/agents/skills *.md
+recursive-include aap/agents/skills/buildin/mysql-reporter/scripts *.py
