@@ -1,22 +1,3 @@
-<div align="center">
-<h1>AAP</h1>
-
-<p><strong>A self-hosted, multi-tenant knowledge agent platform</strong><br/>Bring RAG, knowledge graphs, and multi-agent execution into one workspace</p>
-
-[![](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=ffffff)](https://github.com/xerrors/AAP/blob/main/docker-compose.yml)
-[![](https://img.shields.io/github/issues/xerrors/AAP?color=F48D73)](https://github.com/xerrors/AAP/issues)
-[![License](https://img.shields.io/github/license/xerrors/AAP.svg?logo=github)](https://github.com/xerrors/AAP/blob/main/LICENSE)
-[![DeepWiki](https://img.shields.io/badge/DeepWiki-blue.svg)](https://deepwiki.com/xerrors/AAP)
-[![zread](https://img.shields.io/badge/Ask_Zread-_.svg?style=flat&color=00b0aa&labelColor=000000&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB3aWR0aD0iMTYiIGhlaWdodD0iMTYiIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZD0iTTQuOTYxNTYgMS42MDAxSDIuMjQxNTZDMS44ODgxIDEuNjAwMSAxLjYwMTU2IDEuODg2NjQgMS42MDE1NiAyLjI0MDFWNC45NjAxQzEuNjAxNTYgNS4zMTM1NiAxLjg4ODEgNS42MDAxIDIuMjQxNTYgNS42MDAxSDQuOTYxNTZDNS4zMTUwMiA1LjYwMDEgNS42MDE1NiA1LjMxMzU2IDUuNjAxNTYgNC45NjAxVjIuMjQwMUM1LjYwMTU2IDEuODg2NjQgNS4zMTUwMiAxLjYwMDEgNC45NjE1NiAxLjYwMDFaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik00Ljk2MTU2IDEwLjM5OTlIMi4yNDE1NkMxLjg4ODEgMTAuMzk5OSAxLjYwMTU2IDEwLjY4NjQgMS42MDE1NiAxMS4wMzk5VjEzLjc1OTlDMS42MDE1NiAxNC4xMTM0IDEuODg4MSAxNC4zOTk5IDIuMjQxNTYgMTQuMzk5OUg0Ljk2MTU2QzUuMzE1MDIgMTQuMzk5OSA1LjYwMTU2IDE0LjExMzQgNS42MDE1NiAxMy43NTk5VjExLjAzOTlDNS42MDE1NiAxMC42ODY0IDUuMzE1MDIgMTAuMzk5OSA0Ljk2MTU2IDEwLjM5OTlaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik0xMy43NTg0IDEuNjAwMUgxMS4wMzg0QzEwLjY4NSAxLjYwMDEgMTAuMzk4NCAxLjg4NjY0IDEwLjM5ODQgMi4yNDAxVjQuOTYwMUMxMC4zOTg0IDUuMzEzNTYgMTAuNjg1IDUuNjAwMSAxMS4wMzg0IDUuNjAwMUgxMy43NTg0QzE0LjExMTkgNS42MDAxIDE0LjM5ODQgNS4zMTM1NiAxNC4zOTg0IDQuOTYwMVYyLjI0MDFDMTQuMzk4NCAxLjg4NjY0IDE0LjExMTkgMS42MDAxIDEzLjc1ODQgMS42MDAxWiIgZmlsbD0iI2ZmZiIvPgo8cGF0aCBkPSJNNCAxMkwxMiA0TDQgMTJaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik00IDEyTDEyIDQiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIxLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgo8L3N2Zz4K&logoColor=ffffff)](https://zread.ai/xerrors/AAP)
-[![demo](https://img.shields.io/badge/demo-00A1D6.svg?style=flat&logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1TZEx6NEit/)
-
-<a href="https://trendshift.io/repositories/24335" target="_blank"><img src="https://trendshift.io/api/badge/repositories/24335" alt="xerrors%2FAAP | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
-
-[[Project home]](https://xerrors.github.io/AAP/) · [[Quick start]](https://xerrors.github.io/AAP/intro/quick-start) · [[Demo]](https://www.bilibili.com/video/BV1TZEx6NEit/) · [[Releases]](https://github.com/xerrors/AAP/releases) · [[中文]](README.md)
-
-</div>
-
-![AAP: a self-hosted, multi-tenant knowledge agent platform](https://xerrors.oss-cn-shanghai.aliyuncs.com/posts/2026/08/20260818-151118-mac-1787037059154-8c08f48c.png)
 
 ## Introduction
 
@@ -47,9 +28,6 @@ AAP is a strong fit for teams that need private deployment, organizational acces
 | Storage | PostgreSQL · Redis · MinIO · Milvus · Neo4j |
 | Doc parsing | MinerU · PaddleX · RapidOCR |
 | Deployment | Docker Compose |
-
-
-![image-20260606190609377](https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260606190609377.png)
 
 ## Quick Start
 
@@ -171,31 +149,3 @@ AAP references and builds on the following excellent open-source projects:
 - [RAGFlow](https://github.com/infiniflow/ragflow) - Referenced for document text chunking strategies.
 - [LangGraph](https://github.com/langchain-ai/langgraph) - Multi-agent orchestration framework and the core architectural foundation of this project.
 - [QwenPaw](https://github.com/agentscope-ai/QwenPaw) - Referenced for model configuration and personal file area design.
-
-## Contributing
-
-Thanks to all contributors for supporting this project!
-
-<a href="https://github.com/xerrors/AAP/contributors">
-  <img src="https://contrib.rocks/image?repo=xerrors/AAP&max=100&columns=10" />
-</a>
-
-## Star History
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=xerrors/AAP)](https://star-history.dera.page/#xerrors/AAP)
-
-[![Give AAP a Star](https://xerrors.oss-cn-shanghai.aliyuncs.com/posts/2026/08/20260818-184409-image-da91658b.png)](https://github.com/xerrors/AAP)
-
-## 📄 License
-
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
-
-Third-party components brought in by Docker Compose (Neo4j Community GPL-3.0, MinIO AGPL-3.0, etc.) retain their original licenses; see the [deployment guide](docs/advanced/deployment.md) for deployment and redistribution boundaries.
-
----
-
-<div align="center">
-
-**If this project helps you, please give us a ⭐️.**
-
-</div>

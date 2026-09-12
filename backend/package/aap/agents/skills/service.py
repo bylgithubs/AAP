@@ -528,6 +528,10 @@ def _replace_skill_target(
     validate: Callable[[Path], None] | None = None,
 ) -> None:
     """将 source_dir 原子地复制为 target_dir：先复制到临时目录，可选校验后再替换。"""
+    if target_dir.exists() and target_dir.is_dir() and not target_dir.is_symlink():
+        if skill_dirs_equal(target_dir, source_dir):
+            return
+
     temp_target = target_dir.with_name(f".{target_dir.name}.tmp-{uuid.uuid4().hex[:8]}")
     trash_dir: Path | None = None
     if temp_target.exists():

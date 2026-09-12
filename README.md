@@ -1,14 +1,6 @@
-![AAP：可私有部署的多租户知识智能体平台](https://xerrors.oss-cn-shanghai.aliyuncs.com/posts/2026/08/20260818-151118-mac-1787037059154-8c08f48c.png)
+[AAP：可私有部署的多租户知识智能体平台]
 
 AAP 是一个可私有部署的多租户知识智能体平台。它把知识库检索、知识图谱、LangGraph 多智能体编排、MCP/Skills、沙盒工具和权限管理放进同一个工作区。
-
-[![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=ffffff)](https://github.com/xerrors/AAP/blob/main/docker-compose.yml)
-[![Release](https://img.shields.io/github/v/release/xerrors/AAP?color=046A82)](https://github.com/xerrors/AAP/releases/latest)
-[![License](https://img.shields.io/github/license/xerrors/AAP.svg?logo=github)](https://github.com/xerrors/AAP/blob/main/LICENSE)
-[![DeepWiki](https://img.shields.io/badge/DeepWiki-blue.svg)](https://deepwiki.com/xerrors/AAP)
-[![Bilibili](https://img.shields.io/badge/知识库演示-00A1D6?logo=bilibili&logoColor=fff)](https://www.bilibili.com/video/BV1erE26iEgv/)
-
-<a href="https://trendshift.io/repositories/24335" target="_blank"><img src="https://trendshift.io/api/badge/repositories/24335" alt="xerrors%2FAAP | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
 
 [项目主页](https://xerrors.github.io/AAP/) · [快速开始](https://xerrors.github.io/AAP/intro/quick-start) · [演示视频](https://www.bilibili.com/video/BV1erE26iEgv/) · [版本记录](https://github.com/xerrors/AAP/releases) · [English](README.en.md)
 
@@ -319,15 +311,7 @@ AAP 把知识进入系统、Agent 执行任务和团队治理放在一条完整�
 
 </details>
 
-## 参与贡献
-
-欢迎提交 Issue、改进文档、修复 Bug 和贡献功能。开发流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，完整规范见 [文档参与指南](docs/develop-guides/contributing.md)。
-
-感谢所有贡献者的支持！
-
-<a href="https://github.com/xerrors/AAP/contributors">
-  <img src="https://contrib.rocks/image?repo=xerrors/AAP&max=100&columns=10" />
-</a>
+开发流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，完整规范见 [文档参与指南](docs/develop-guides/contributing.md)。
 
 ---
 
@@ -344,4 +328,3 @@ AAP 的实现和文档参考了以下优秀的开源项目：
 
 AAP 本体采用 MIT License，详见 [LICENSE](LICENSE)。Docker Compose 引入的第三方组件遵循各自的许可证；再分发和商业部署前，请按实际镜像版本核对上游许可和源码义务，相关边界见[生产部署指南](docs/advanced/deployment.md)。
 
-[![给 AAP 一个 Star](https://xerrors.oss-cn-shanghai.aliyuncs.com/posts/2026/08/20260818-184409-image-da91658b.png)](https://github.com/xerrors/AAP)
