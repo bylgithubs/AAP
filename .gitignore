@@ -75,6 +75,7 @@ saves_dev
 notebooks
 graphrag
 docker/volumes
+backend/skill-projections
 docs/vibe
 .cursorrules
 
