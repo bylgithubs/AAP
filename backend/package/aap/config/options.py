@@ -107,13 +107,13 @@ system_options = Option(
                 "key": "default_model",
                 "label": "默认对话模型",
                 "type": "model",
-                "default": "siliconflow-cn:Pro/MiniMaxAI/MiniMax-M2.5",
+                "default": "siliconflow-cn:deepseek-ai/DeepSeek-V4-Flash",
             },
             {
                 "key": "fast_model",
                 "label": "快速响应模型",
                 "type": "model",
-                "default": "siliconflow-cn:Pro/MiniMaxAI/MiniMax-M2.5",
+                "default": "siliconflow-cn:deepseek-ai/DeepSeek-V4-Flash",
             },
             {
                 "key": "embed_model",
@@ -131,7 +131,7 @@ system_options = Option(
                 "key": "content_guard_llm_model",
                 "label": "内容审查 LLM 模型",
                 "type": "model",
-                "default": "siliconflow-cn:Pro/MiniMaxAI/MiniMax-M2.5",
+                "default": "siliconflow-cn:deepseek-ai/DeepSeek-V4-Flash",
             },
             {
                 "key": "default_ocr_engine",
