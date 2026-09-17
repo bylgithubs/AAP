@@ -1,0 +1,619 @@
+================================================================================
+          AAP 项目分支流程树（学习版）
+================================================================================
+
+总览：先理解项目骨架
+────────────────────────────────────────────────────────────────────────────────
+
+AAP 是一个 FastAPI + ARQ + LangGraph 的三层架构智能体平台：
+- API 层 (server/):        HTTP 入口、路由、中间件、lifespan 启动/关闭
+- 业务层 (package/aap/services/):  用例编排、队列管理、Worker 执行、Agent 运行
+- 基础设施层 (package/aap/repositories + storage/):  PostgreSQL / Redis / MinIO 访问边界
+
+
+================================================================================
+流程一：API 服务启动流程
+================================================================================
+
+原理和作用：
+  FastAPI 的 lifespan 上下文管理器在应用首次接收请求前，按依赖顺序初始化
+  数据库、内置 Agent/Skills/MCP、Redis、Sandbox、Tasker，确保系统具备
+  完整的运行能力。启动失败会阻止 API 接流量。
+
+[入口] backend/server/main.py:75   app = FastAPI(lifespan=lifespan)   # app 挂载 lifespan
+ ├─ [入口] backend/server/utils/lifespan.py:223  @asynccontextmanager async def lifespan(app)
+ │   └─ [入口] backend/server/utils/lifespan.py:54  async def _startup(app)
+ │       ├─ Step 1: backend/server/utils/lifespan.py:61
+ │       │   └─ _initialize_startup_component("security_secrets", required=True, AuthUtils.require_security_secrets)
+ │       │   └─ 【注释】校验 SECURITY_SECRETS 环境变量（JWT 签名密钥），缺失则拒绝启动
+ │       ├─ Step 2: backend/server/utils/lifespan.py:69
+ │       │   └─ pg_manager.initialize() -> require_current_schema()
+ │       │   └─ 【注释】连接 PostgreSQL 并校验 Schema 版本（只允许 storage-migrator 改表）
+ │       ├─ Step 3: backend/server/utils/lifespan.py:78
+ │       │   └─ ensure_options_in_db(session) -> invalidate_option_cache()
+ │       │   └─ 【注释】确保 system_options 表存在并刷新 Redis 缓存
+ │       ├─ Step 4: backend/server/utils/lifespan.py:83
+ │       │   └─ _initialize_startup_component("builtin_mcp_servers", required=False)
+ │       │   └─ 【注释】注册内置 MCP server（失败降级，不阻断启动）
+ │       ├─ Step 5: backend/server/utils/lifespan.py:98
+ │       │   └─ _initialize_startup_component("builtin_skills", required=True)
+ │       │   └─ 【注释】通过 pg_advisory_lock 串行同步内置 Skill（多实例防并发）
+ │       ├─ Step 6: backend/server/utils/lifespan.py:117
+ │       │   └─ _initialize_startup_component("default_agents", required=True)
+ │       │   └─ 【注释】确保默认 ChatbotAgent、Subagent、DeepResearch Agent 入库
+ │       ├─ Step 7: backend/server/utils/lifespan.py:131
+ │       │   └─ _initialize_startup_component("model_providers", required=True)
+ │       │   └─ 【注释】确保内置模型供应商定义入库
+ │       ├─ Step 8: backend/server/utils/lifespan.py:149
+ │       │   └─ _initialize_startup_component("model_cache", required=True)
+ │       │   └─ 【注释】用数据库事实重建进程内 model_cache（v2 模型选择器用）
+ │       ├─ Step 9: backend/server/utils/lifespan.py:157 (if not lite_mode)
+ │       │   └─ knowledge_base.initialize()
+ │       │   └─ 【注释】初始化知识库管理器（Milvus/MCP 连接器，LITE 跳过）
+ │       ├─ Step 10: backend/server/utils/lifespan.py:176
+ │       │   └─ get_redis_client() -> ping()
+ │       │   └─ 【注释】预热 Redis（run 队列），不可用时仅 warning 不阻断
+ │       ├─ Step 11: backend/server/utils/lifespan.py:181
+ │       │   └─ _initialize_startup_component("sandbox_provider", required=True)
+ │       │   └─ 【注释】初始化沙盒提供者（容器/进程隔离的 Agent 执行环境）
+ │       └─ Step 12: backend/server/utils/lifespan.py:188
+ │           └─ tasker.start()
+ │           └─ 【注释】启动进程内 Tasker（知识库解析、评估、图谱构建等后台任务）
+[出口] backend/server/utils/lifespan.py:189  app.state.startup_complete = True  # 标记启动完成
+
+
+================================================================================
+流程二：ARQ Worker 启动流程
+================================================================================
+
+原理和作用：
+  Worker 独立进程通过 ARQ 连接 Redis 任务队列，消费由 API 侧派发的 AgentRun
+  任务。启动时同样做 Schema 校验和内置组件初始化，但不启动 Web 服务器。
+
+[入口] backend/server/worker_main.py:13   from aap.services.run_worker import WorkerSettings
+ └─ [入口] backend/package/aap/services/run_worker.py:~1500 (文件末尾)
+     └─ class WorkerSettings:
+         ├─ functions = [process_agent_run]          # 注册 job handler（唯一业务入口）
+         ├─ max_tries = 2                              # 每个 job 最多重试 2 次
+         ├─ job_timeout = 3600                         # 单 job 超时 1 小时
+         ├─ on_startup = _worker_startup               # Worker 进程启动时执行
+         │   ├─ AuthUtils.require_security_secrets     # 安全密钥校验
+         │   ├─ pg_manager.initialize()                # PG 连接初始化
+         │   ├─ pg_manager.require_current_schema()    # Schema 版本校验
+         │   ├─ ensure_builtin_skills_in_db()          # 内置 Skill 同步
+         │   ├─ ensure_builtin_mcp_servers_in_db()     # 内置 MCP 同步
+         │   ├─ ensure_builtin_model_providers_in_db() # 内置模型供应商
+         │   ├─ sandbox_provider.init()                # 沙盒初始化
+         │   ├─ reconcile_expired_run_leases()         # 收敛过期 Run lease
+         │   └─ reconcile_pending_runtime_cleanups()   # 收敛待清理 runtime
+         ├─ on_shutdown = _worker_shutdown              # 关闭 sandbox + 清理资源
+         └─ redis_settings = get_arq_redis_settings()  # Redis 连接参数
+
+【注释】Worker 没有 HTTP 端口，纯粹消费 Redis 队列。与 API 共用 PostgreSQL schema
+       但拥有独立的进程身份 (WORKER_ID = f"worker-{uuid.uuid4().hex}")
+
+
+================================================================================
+流程三：普通 Chat Run 提交流程（核心主链路）
+================================================================================
+
+原理和作用：
+  用户通过 Web Chat 界面发送消息 -> 前端调用 POST /api/agent/runs -> API
+  在 PostgreSQL 中写入 Request + Message，根据 FIFO 队列状态决定"立即派发"
+  还是"入队等待" -> 只有数据库提交成功后才向 ARQ 投递 Run。
+
+  架构不变量：PostgreSQL 保存事实，Redis 只投递。
+
+[入口] backend/server/routers/agent_router.py:273  @agent_router.post("/runs")  async def create_agent_run()
+ ├─ 【分支判断】payload.resume is not None ?          # 是否为 resume（人机输入/审批恢复）
+ │   ├─ YES -> 走流程四：Resume Run 恢复流程
+ │   └─ NO  -> 继续普通 chat 路径
+ │
+ ├─ Step 1: agent_router.py:300-304
+ │   └─ meta["request_id"] = meta.get("request_id") or str(uuid.uuid4())  # 幂等 request_id
+ │   └─ input_message = build_chat_input_message(payload.query, payload.image_content)  # 解析输入
+ │   └─ 【注释】AgentRunCreate 到 AgentRunInputMessage 的协议适配层
+ │
+ └─ Step 2: backend/server/routers/agent_router.py:306
+     └─ submit_run_command(command=RunSubmissionCommand(...), current_user, db)
+         │
+         │  ==================================================================
+         │  进入 run_submission_service.py:93 async def submit_run_command()
+         │  ==================================================================
+         │
+         ├─ Step 3: run_submission_service.py:122-134
+         │   └─ 校验 RunOrigin（source/channel 非空、长度限制、过滤保留键）
+         │   └─ 【注释】入口来源标记，写入 Request.origin_metadata 用于审计
+         │
+         ├─ Step 4: run_submission_service.py:137-145
+         │   └─ AgentRepository(db).get_visible_by_slug(slug, user, kind="main")
+         │   └─ 【注释】按 slug + 用户可见性过滤查找 Agent；找不到 -> 404
+         │
+         ├─ Step 5: run_submission_service.py:148-178
+         │   └─ 幂等性检查：查 AgentRunRequest 和 AgentRunRepository 表
+         │   ├─ 场景 A：已有 Run 但无 Request（子 Agent 或遗留）-> 作用域校验后直接返回已有 run
+         │   ├─ 场景 B：已有 Request 且 thread_id 不一致 -> request_id 冲突（409）
+         │   └─ 场景 C：全新 request_id -> 继续
+         │   └─ 【注释】幂等性保障：同一 request_id 重试不会重复创建
+         │
+         ├─ Step 6: run_submission_service.py:182
+         │   └─ agent_manager.get_agent(agent_item.backend_id)  # 获取 Agent backend 工厂
+         │   └─ 【注释】backend 是 Agent 的执行引擎，如 "ChatbotAgent"、"DeepResearchAgent"
+         │
+         ├─ Step 7: run_submission_service.py:188-216
+         │   └─ ConversationRepository(db).get_conversation_by_thread_id(thread_id)
+         │   ├─ 存在 -> 直接使用
+         │   └─ 不存在:
+         │       ├─ Web Chat 路径 (create_conversation=False) -> 404
+         │       └─ 外部入口路径 (create_conversation=True) -> 嵌套事务创建 Project + Conversation
+         │       └─ 【注释】Conversation 绑定 Project，Project 绑定 workdir_path（持久化视图）
+         │
+         ├─ Step 8: run_submission_service.py:219-225
+         │   └─ 构建最终 request_metadata（合并 origin_metadata + 入口 metadata）
+         │
+         ├─ Step 9: run_submission_service.py:233  * 核心入队决策
+         │   └─ intake_request(db=db, request_id, uid, agent_slug, thread_id, ...)
+         │       │
+         │       │  ==================================================================
+         │       │  进入 agent_request_queue_service.py:144
+         │       │  async def intake_request()
+         │       │  ==================================================================
+         │       │
+         │       ├─ Step 9.1: agent_request_queue_service.py:~180
+         │       │   └─ 校验 queue_policy in {enqueue, reject, steer}
+         │       │   └─ 【注释】排队策略决定遇到活跃 Run 时的行为
+         │       │
+         │       ├─ Step 9.2: agent_request_queue_service.py:~200
+         │       │   └─ 查活跃 Run + 最新 Request 状态（FOR UPDATE 行锁）
+         │       │   └─ 【注释】FIFO 队列 = (uid, agent_slug, thread_id) 三元组
+         │       │
+         │       ├─ Step 9.3: agent_request_queue_service.py:~230
+         │       │   └─ 创建 AgentRunRequest 行（flush 不 commit）
+         │       │
+         │       ├─ Step 9.4: agent_request_queue_service.py:~240
+         │       │   └─ 创建 Message 行（用户输入消息，flush 不 commit）
+         │       │
+         │       └─ Step 9.5: agent_request_queue_service.py:~260
+         │           └─ 【分支】是否能立即派发？
+         │               ├─ YES（队头无活跃 Run）-> 调 create_agent_run() 构建 AgentRun
+         │               │   └─ 返回 IntakeResult(status="dispatched", run_id=xxx)
+         │               ├─ NO 且 queue_policy=enqueue -> 返回 IntakeResult(status="queued", queue_position=N)
+         │               ├─ NO 且 queue_policy=reject -> 返回 IntakeResult(status="rejected")
+         │               └─ NO 且 queue_policy=steer -> 标记为引导请求（优先接替）
+         │
+         └─ Step 10: run_submission_service.py:~260  * 提交 + 投递
+             └─ finalize_intake(db=db, intake=intake, uid, workdir_path)
+                 │
+                 │  ==================================================================
+                 │  进入 agent_request_queue_service.py:548
+                 │  async def finalize_intake()
+                 │  ==================================================================
+                 │
+                 ├─ 【分支】intake.status ?
+                 │   ├─ "dispatched" -> finalize_dispatch()
+                 │   │   ├─ db.commit()                              # 先提交事务
+                 │   │   ├─ materialize_managed_workdir()             # 物化 managed 目录（如需要）
+                 │   │   └─ enqueue_agent_run(run_id, arq_settings)  # 再投递 ARQ（架构不变量！）
+                 │   │   └─ 【注释】ARQ 投递必须在 commit 之后，否则 Worker 找不到 Run
+                 │   └─ "queued" / "rejected" -> db.commit()          # 仅提交，不投递
+                 │
+                 └─ 【返回】dict{request_id, status, run_id, stream_url, request_events_url, queue_position}
+                     └─ 【注释】dispatched 时 stream_url 指向 Run SSE；queued 时指向 Request SSE
+
+[出口] backend/server/routers/agent_router.py:320  return await submit_run_command(...)  # 返回客户端
+
+
+================================================================================
+流程四：Resume Run 恢复流程
+================================================================================
+
+原理和作用：
+  Agent 执行中触发工具审批 / 人机输入 -> Run 进入 interrupted 状态并在
+  LangGraph checkpoint 保存现场 -> 用户回复后前端带 resume 载荷再次调用
+  /agent/runs -> 直接新建 Run 从 checkpoint 恢复，不经过普通 FIFO 队列。
+
+[入口] backend/server/routers/agent_router.py:280  if payload.resume is not None:
+ ├─ 前置校验:
+ │   ├─ payload.queue_policy 必须 == "enqueue"（resume 不支持其他策略）
+ │   └─ payload.query 可选：恢复时可能带新的用户消息
+ │
+ └─ create_agent_run_view(
+     input_message, agent_slug, thread_id, meta, model_spec, tool_approval_mode,
+     current_uid, db, resume=payload.resume, created_by_run_id=payload.created_by_run_id
+ )
+     │
+     │  ==================================================================
+     │  进入 agent_run_service.py (create_agent_run_view)
+     │  ==================================================================
+     │
+     ├─ Step 1: 查找目标 Conversation + 旧 Run（created_by_run_id 指向被恢复的 interrupted Run）
+     ├─ Step 2: 创建新 AgentRun 行 (run_type="resume", status="pending")
+     ├─ Step 3: 构建 input_payload.runtime 包含 resume 输入
+     ├─ Step 4: db.commit() -> enqueue_agent_run() 投递 ARQ
+     └─ 返回 {request_id, run_id, stream_url, status="dispatched"}
+
+【注释】Resume Run 的特点：
+  1. run_type="resume"，Worker 执行时调 stream_agent_resume() 而非 stream_agent_chat()
+  2. resume 载荷包含 LangGraph checkpoint_id 或中断时的用户回复
+  3. 不进入 FIFO 队列（架构不变量：resume 不重新接入普通消息 FIFO）
+
+
+================================================================================
+流程五：Worker 执行 AgentRun 流程（核心执行链路）
+================================================================================
+
+原理和作用：
+  ARQ Worker 从 Redis 队列取出 Run -> 抢占 lease（CAS 乐观锁确保唯一 owner）
+  -> 构建 LangGraph 执行上下文 -> 消费 LangGraph stream 逐 chunk 处理
+  -> 终态落库 + 派发下一个排队请求。
+
+[入口] backend/package/aap/services/run_worker.py:1233  async def process_agent_run(ctx, run_id):
+ │
+ ├─ Step 1: run_worker.py:1266-1285  Run 存在性 + 终态检查
+ │   ├─ Run 不存在 -> warning + return（可能已被清理）
+ │   ├─ Run 已终态:
+ │   │   ├─ 收敛活跃后代 Run（_finish_execution_tree_children）
+ │   │   ├─ 若 runtime_cleanup_pending -> _require_runtime_cleanup() 让 ARQ 重试
+ │   │   ├─ status=completed -> dispatch_next_request() 派发同队下一个
+ │   │   └─ return
+ │   └─ runtime_cleanup_pending 标记 -> 让 ARQ 重试先完成清理
+ │
+ ├─ Step 2: run_worker.py:1293-1296  抢占 lease（CAS）
+ │   ├─ worker_id = _run_owner_token(ctx)  # 生成本次 attempt 唯一 owner token
+ │   └─ mark_run_running(run_id, worker_id)  # 只有 RUNNING 状态能成功；被抢占/过期 -> return
+ │   └─ 【注释】lease 机制：120s 租期 + 30s 心跳续租；过期 ownership 不能被静默接管
+ │
+ ├─ Step 3: run_worker.py:1311-1380  输入校验层
+ │   ├─ _is_cancel_requested(run_id) -> 取消信号 -> 提前终止
+ │   ├─ input_payload 必须是 dict -> failed(invalid_input_payload)
+ │   ├─ input_payload.runtime 必须是 dict -> failed(invalid_runtime_payload)
+ │   ├─ _load_input_message(input_message_id) -> 加载 DB 中的 AgentMessage
+ │   │   └─ 不存在 -> failed(input_message_not_found)
+ │   ├─ run_type in {chat, resume, subagent} -> 不支持则 failed(invalid_run_type)
+ │   ├─ _load_user(uid) -> 加载用户对象
+ │   └─ _validate_run_workdir_binding(run) -> 校验 Conversation/Workdir 归属
+ │       └─ 【注释】防止 Run 跨 Project 访问；NonRetryableRunError -> 直接 failed
+ │
+ ├─ Step 4: run_worker.py:1392-1419  输入反序列化（run_type 分支）
+ │   ├─ run_type=="resume"
+ │   │   └─ resume_input = input_metadata.get("resume")  # 取恢复载荷
+ │   │   └─ None -> failed(resume_input_not_found)
+ │   └─ run_type in {"chat", "subagent"}
+ │       └─ restore_chat_input_message(content, image_content, metadata)  # 反序列化为 LangGraph 格式
+ │       └─ ValueError -> failed(invalid_input_message)
+ │
+ ├─ Step 5: run_worker.py:1423  persist_run_manifest(run, user, worker_id)
+ │   └─ 【注释】write-once 固化运行清单（Agent 配置快照、workdir 绑定、model_spec）
+ │   └─ manifest_persist_failed -> 永远不开始执行
+ │
+ ├─ Step 6: run_worker.py:1436-1458  执行前复查 + 构建 meta
+ │   ├─ 复查取消信号（固化期间用户可能已取消）
+ │   └─ 构建 meta dict -> 包含 run_id, request_id, agent_slug, thread_id, uid, workdir_path...
+ │
+ ├─ Step 7: run_worker.py:1460-1470  * 启动 RunContext（取消监控 + 心跳）
+ │   └─ run_ctx.start() -> asyncio.create_task(_cancel_monitor()) + _heartbeat_loop()
+ │   └─ 【注释】心跳每 30s 续租 lease；取消监控轮询 Redis cancel signal
+ │
+ ├─ Step 8: run_worker.py:1480-1510  * LangGraph 执行分支（核心！）
+ │   ├─ run_type=="chat" -> stream_agent_chat(...)
+ │   ├─ run_type=="resume" -> stream_agent_resume(...)
+ │   └─ run_type=="subagent" -> stream_agent_chat(parent_thread_id=...)
+ │   │
+ │   │  ==================================================================
+ │   │  进入 chat_service.py:938 async def stream_agent_chat()
+ │   │  ==================================================================
+ │   │
+ │   │  LangGraph stream 内部执行：
+ │   │  ├─ 加载 Agent 配置 + LangGraph graph（构建节点图）
+ │   │  ├─ 组装 middlewares（memory, skills, mcp, subagent, steer, summary, token_usage）
+ │   │  ├─ 注册 toolkits（本地工具 + 动态 Skill 工具）
+ │   │  ├─ 注入 sandbox runtime context
+ │   │  ├─ 调用 graph.astream() -> 逐 yield chunk
+ │   │  └─ 【注释】每个 chunk 是 LangGraph 节点的输出，需解析后转为 SSE 事件
+ │   │
+ │   └─ * _consume_stream_with_cancel(stream, ctx) 消费流
+ │       ├─ 逐 chunk 处理:
+ │       │   ├─ chunk 含 agent message -> 写 assistant Message + publish run_stream_event
+ │       │   ├─ chunk 含 tool call -> publish tool_call event
+ │       │   ├─ chunk 含 loading -> ChunkedEventWriter 缓冲后 flush
+ │       │   ├─ chunk 含 interrupt -> 触发审批/人机输入
+ │       │   └─ chunk 含 subagent -> 启动子 AgentRun（run_type="subagent"）
+ │       └─ 取消检测：每次循环检查 run_ctx.cancel_event
+ │
+ ├─ Step 9: run_worker.py:1600  * 终态分支
+ │   ├─ LangGraph 正常结束 -> mark_run_terminal("completed", ...)
+ │   ├─ LangGraph interrupt -> mark_run_terminal("interrupted", ...)  # 等待用户回复
+ │   ├─ LangGraph error -> mark_run_terminal("failed", error_type, error_message)
+ │   └─ 【注释】终态同事务提交 output_message_id（指向 assistant Message）
+ │
+ ├─ Step 10: run_worker.py:1650  * 异常处理分支
+ │   ├─ asyncio.CancelledError:
+ │   │   ├─ 用户主动取消 -> mark_run_terminal("cancelled")
+ │   │   └─ infrastructure 中断 -> mark_run_terminal("failed", "infrastructure_interrupt")
+ │   ├─ RuntimeCleanupPendingError -> raise RetryableRunError（让 ARQ 重试）
+ │   ├─ OperationalError (DB 瞬断) -> raise RetryableRunError
+ │   └─ 其他 Exception -> mark_run_terminal("failed", "unexpected_error")
+ │
+ └─ Step 11: run_worker.py:1700  * finally 清理（始终执行）
+     ├─ run_ctx.close() -> 取消心跳 + 取消监控协程
+     ├─ _finish_execution_tree_children() -> 收敛活跃后代 Run
+     ├─ clear_cancel_signal(run_id) -> 清除 Redis cancel key
+     ├─ _require_runtime_cleanup(run) -> 清理 sandbox runtime
+     └─ dispatch_next_request(uid, agent_slug, thread_id) -> 派发同队下一个排队请求
+         └─ 【注释】架构不变量：FIFO 队列串行，一个 Run 完成/终态后才能派发下一个
+
+[出口] run_worker.py:~1730  process_agent_run 结束
+
+
+================================================================================
+流程六：AgentRun 取消流程
+================================================================================
+
+原理和作用：
+  用户在 Run 执行中点击"停止" -> 前端调 POST /api/agent/runs/{run_id}/cancel
+  -> API 同时写 PostgreSQL（cancel_requested 状态）和 Redis cancel signal
+  -> Worker 的取消监控协程检测到信号 -> LangGraph stream 中断
+  -> Run 终态为 cancelled。
+
+[入口] backend/server/routers/agent_router.py:433  @agent_router.post("/runs/{run_id}/cancel")
+ └─ cancel_agent_run_view(run_id, current_uid, db)
+     │
+     │  ==================================================================
+     │  进入 agent_run_service.py:cancel_agent_run_view
+     │  ==================================================================
+     │
+     ├─ 校验 Run 归属（uid + conversation_thread_id 匹配）
+     ├─ 【分支】Run 当前状态
+     │   ├─ status="pending" -> 标记 Run + 关联 Request 为 cancelled（不经过 Worker）
+     │   ├─ status="running" 或 "cancel_requested"
+     │   │   ├─ publish_cancel_signal(run_id) -> 写 Redis cancel key（低延迟）
+     │   │   └─ mark_run_cancel_requested() -> 写 PostgreSQL cancel_requested 状态（durable 兜底）
+     │   └─ 已终态 -> 直接返回当前状态
+     └─ db.commit()
+
+【Worker 侧检测】
+ run_worker.py:1312  _is_cancel_requested(run_id) -> 先查 Redis cancel key（200ms 轮询）
+ run_worker.py:cancel_monitor_loop -> 轮询 PostgreSQL cancel_requested 状态（1s 兜底）
+ 检测到 -> run_ctx.cancel_event.set() -> asyncio.CancelledError -> mark_run_terminal("cancelled")
+
+
+================================================================================
+流程七：登录认证流程
+================================================================================
+
+原理和作用：
+  用户通过 OAuth2 Password Form 提交账号密码 -> 多层限流校验 -> 用户查询
+  + 密码验证 -> JWT Token 签发。同时支持 OIDC 单点登录和 CLI 设备码登录。
+
+[入口] backend/server/routers/auth_router.py:220  @auth.post("/token")  login_for_access_token()
+ │
+ ├─ Step 1: auth_router.py:227-237  多层限流
+ │   ├─ backend/server/main.py:95  LoginRateLimitMiddleware（进程内 memory，10次/60s）
+ │   ├─ login_rate_limit_service.py:check_login_rate_limit（Redis 滑动窗口）
+ │   └─ 超限 -> HTTP 429 + Retry-After header
+ │
+ ├─ Step 2: auth_router.py:239-249  用户查询
+ │   └─ UserRepository(db).get_by_login_identifier(login_identifier)  # 支持 username/phone_number
+ │   ├─ 不存在 -> record_login_failure -> HTTP 401（通用错误防枚举）
+ │   ├─ user.is_deleted -> HTTP 403（账户已注销）
+ │   └─ user.is_login_locked() -> HTTP 423 + X-Lock-Remaining header
+ │
+ ├─ Step 3: auth_router.py:268-272  过期锁定清零
+ │   └─ user.login_locked_until != None 且非 None -> reset_failed_login() 防止解锁后首败即锁
+ │
+ ├─ Step 4: auth_router.py:274-297  密码验证
+ │   └─ AuthUtils.verify_password(user.password_hash, form_data.password)
+ │   ├─ 失败:
+ │   │   ├─ record_login_failure -> user.increment_failed_login()
+ │   │   ├─ log_operation("登录失败")
+ │   │   ├─ user.is_login_locked() -> HTTP 423（账户锁定）
+ │   │   └─ 否则 -> HTTP 401
+ │   └─ 成功 -> 继续
+ │
+ ├─ Step 5: auth_router.py:300-316  成功后处理
+ │   ├─ user.reset_failed_login() -> user.last_login = utc_now_naive()
+ │   ├─ clear_login_failures(client_ip, login_identifier)
+ │   ├─ AuthUtils.create_access_token({"sub": str(user.id)}) -> JWT
+ │   ├─ log_operation("登录")
+ │   └─ DepartmentRepository.get_name_by_id() -> 部门名称
+ │
+ └─ Step 6: 返回 Token + 用户信息 JSON
+
+【其他认证分支】
+ ├─ OIDC 单点登录: auth_router.py:1012-1033
+ │   ├─ GET /auth/oidc/config -> 公开配置（enabled/登录URL/供应商名）
+ │   ├─ GET /auth/oidc/login-url -> 构造 OIDC provider 授权 URL
+ │   ├─ GET /auth/oidc/callback -> provider 重定向回来带 code + state
+ │   └─ POST /auth/oidc/exchange-code -> 用 code 换用户信息 + 签发 JWT
+ │
+ ├─ CLI 设备码登录: auth_router.py:337-381
+ │   ├─ POST /auth/cli/sessions -> 创建设备码（device_code + user_code + 过期时间）
+ │   ├─ GET /auth/cli/sessions/{user_code} -> CLI 轮询授权状态
+ │   ├─ POST /auth/cli/sessions/{user_code}/approve -> 已登录用户在浏览器确认授权
+ │   └─ POST /auth/cli/sessions/token -> CLI 用 device_code 换 API Key + Secret
+ │
+ └─ 系统管理员初始化: auth_router.py:391-438
+     ├─ GET /auth/check-first-run -> 判断是否首次运行
+     ├─ POST /auth/initialize -> 创建初始 superadmin（仅 first_run 时可用）
+     └─ 【注释】uid 需字母数字下划线、3-20 字符；手机号可选
+
+
+================================================================================
+流程八：HTTP 中间件链路
+================================================================================
+
+原理和作用：
+  FastAPI 中间件按注册顺序反向执行（洋葱模型）。当前请求处理链路从外到内：
+  CORS -> LoginRateLimit -> AccessLog -> 认证 -> 路由。
+
+[入口] backend/server/main.py:75  app = FastAPI(lifespan=lifespan)
+ │
+ ├─ middleware 注册顺序（main.py:80-135）:
+ │   ├─ 1. CORSMiddleware            # 最外层，处理跨域预检
+ │   ├─ 2. AccessLogMiddleware       # 中间层，记录请求耗时
+ │   └─ 3. LoginRateLimitMiddleware  # 最内层，登录限流
+ │
+ ├─ 请求进入时的执行顺序（洋葱模型）:
+ │   +-- AccessLogMiddleware.dispatch()   -> 计时 start
+ │   | +-- LoginRateLimitMiddleware.dispatch() -> 检查是否 /api/auth/token + POST
+ │   | |   ├─ 是 -> IP+账号滑动窗口检查（10次/60s）
+ │   | |   |   ├─ 超限 -> HTTP 429 + Retry-After header
+ │   | |   |   └─ 通过 -> 继续 call_next
+ │   | |   └─ 否 -> 直接 call_next
+ │   | └─ call_next()
+ │   └─ AccessLogMiddleware -> 记录耗时 + 状态码
+ │
+ └─ 认证（不在 middleware，在路由依赖注入层）:
+     └─ server/utils/auth_middleware.py
+         ├─ get_required_user() -> 解析 JWT + 查 DB User（所有业务路由）
+         ├─ get_admin_user()   -> required + role in {admin, superadmin}
+         └─ get_superadmin_user() -> required + role==superadmin
+     └─ 【注释】FastAPI 的 Depends 是函数式依赖，不是 Starlette middleware
+
+
+================================================================================
+流程九：Run 事件流（SSE 推送）
+================================================================================
+
+原理和作用：
+  前端发起 Run 后获得 stream_url -> 建立 SSE 长连接 -> Worker 将 LangGraph
+  stream 的每个 chunk 转为结构化事件写入 Redis Stream -> SSE endpoint 消费
+  Redis Stream 推给前端。排队阶段消费 Request SSE，执行阶段消费 Run SSE。
+
+[入口] backend/server/routers/agent_router.py:396  GET /requests/{request_id}/events -> Request SSE
+[入口] backend/server/routers/agent_router.py:440  GET /runs/{run_id}/events -> Run SSE
+ │
+ ├─ Request SSE（排队阶段）:
+ │   └─ stream_request_events(request_id, uid, db_session_factory)
+ │       ├─ 轮询 PostgreSQL AgentRunRequest 表（SSE_POLL_INTERVAL_SECONDS）
+ │       ├─ 状态变化（queued->dispatched/cancelled/rejected）-> 推送事件
+ │       ├─ 定期发送 heartbeat（SSE_HEARTBEAT_SECONDS）
+ │       └─ SSE_MAX_CONNECTION_MINUTES 超时自动断开
+ │
+ └─ Run SSE（执行阶段）:
+     └─ stream_agent_run_events(run_id, after_seq, uid, verbose)
+         ├─ Worker 侧: append_run_stream_event(run_id, event, seq) -> 写 Redis Stream
+         │   └─ 事件类型: run_started, metadata, message_delta, tool_call,
+         │              interrupt, run_completed, run_failed...
+         ├─ SSE endpoint 侧: XREAD 消费 Redis Stream
+         │   └─ after_seq / Last-Event-ID 支持断线恢复
+         └─ 【注释】Redis Stream 按 seq 递增，客户端只消费自己 run 的事件
+
+
+================================================================================
+流程十：Worker 后台收敛任务
+================================================================================
+
+原理和作用：
+  Worker 启动时会启动两个后台协程，周期性修复"进程崩溃后遗留的脏状态"。
+  这是 Worker 进程内的自保护机制，不依赖 API 进程。
+
+[入口] backend/package/aap/services/run_worker.py:~1550 (WorkerSettings.on_startup)
+ └─ _start_reconciliation_tasks() -> 启动两个 asyncio.Task
+     │
+     ├─ Task 1: reconcile_expired_run_leases()  # 每 RUN_RECONCILIATION_SECONDS 周期执行
+     │   ├─ 扫描 PostgreSQL 中 running 状态但 lease 过期的 Run
+     │   ├─ 对每个过期 Run:
+     │   │   ├─ _finish_execution_tree_children(run) -> 收敛活跃后代
+     │   │   └─ mark_run_terminal(run_id, "failed", "worker_lease_expired", ownership 已丢失)
+     │   └─ 【注释】过期 ownership 不能被静默接管 -> 统一标记 failed 让外部系统决定是否重试
+     │
+     └─ Task 2: reconcile_pending_runtime_cleanups()  # 与 Task 1 同周期
+         ├─ 扫描 runtime_cleanup_pending=true 的终态 Run
+         ├─ _require_runtime_cleanup(run) -> 执行 sandbox provider.release()
+         └─ 清理成功后重置 runtime_cleanup_pending 标记
+
+
+================================================================================
+流程十一：知识库能力流程（LITE 模式可选）
+================================================================================
+
+原理和作用：
+  LITE_MODE 环境变量关闭时，系统注册知识库路由、Milvus 向量库、图谱查询
+  和评估能力。知识文件上传 -> 对象存储 -> 解析（MinerU/OCR）-> 分块策略
+  -> 入库（Milvus）-> 检索增强。
+
+[入口] backend/server/routers/__init__.py:52  if _KNOWLEDGE_ENABLED:  # LITE 模式下跳过这组路由
+ │
+ ├─ 知识库管理: /api/knowledge/* (knowledge_router.py)
+ │   ├─ POST /knowledge/databases -> 创建知识库（Milvus collection 映射）
+ │   ├─ POST /knowledge/databases/{kb_id}/files -> 上传文件到 MinIO -> 触发 Tasker 解析
+ │   ├─ DELETE /knowledge/databases/{kb_id}/files/{file_id} -> 删除文件 + 向量
+ │   └─ POST /knowledge/databases/{kb_id}/query -> 向量检索（用户/Agent 均可调）
+ │
+ ├─ 知识评估: /api/evaluation/* (knowledge_eval_router.py)
+ │   └─ 离线问答对生成 -> Benchmark 评估 -> 指标汇总
+ │
+ ├─ 图谱查询: /api/graph/* (graph_router.py)
+ │   └─ Neo4j 知识图谱实体/关系查询
+ │
+ └─ 知识仪表盘: /api/dashboard/stats/knowledge (knowledge_dashboard_router.py)
+     └─ 知识库数量、文件数、分块数聚合
+
+
+================================================================================
+流程十二：系统健康与就绪检查
+================================================================================
+
+原理和作用：
+  Compose 编排依赖健康检查判断服务是否就绪。/health 仅表示 API 进程 liveness；
+  /ready 额外校验 PostgreSQL、Redis、核心启动组件完成状态。
+
+[入口] backend/server/routers/system_router.py:27  GET /api/system/health
+ └─ 返回 {"status": "ok", "message": "进程正常运行", "version": "x.y.z"}
+ └─ 【注释】不依赖任何外部组件，进程活着就能返回
+
+[入口] backend/server/routers/system_router.py:33  GET /api/system/ready
+ └─ get_readiness(startup_complete, startup_components)
+     ├─ 检查 pg_manager 连接池 -> select 1
+     ├─ 检查 Redis ping
+     ├─ 检查所有 required 启动组件状态
+     │   ├─ security_secrets: ok?
+     │   ├─ schema_version: match?
+     │   ├─ builtin_skills: ok?
+     │   ├─ default_agents: ok?
+     │   ├─ model_providers: ok?
+     │   ├─ model_cache: ok?
+     │   ├─ knowledge_base: ok?（非 LITE 时）
+     │   └─ sandbox_provider: ok?
+     ├─ 检查 ARQ worker 健康 key（Redis WORKER_HEALTH_KEY + TTL）
+     ├─ 检查 reconciliation 健康 key（Redis WORKER_RECONCILIATION_HEALTH_KEY）
+     ├─ 【分支】全部 OK -> HTTP 200 + {"status": "ready", ...}
+     └─ 任一未就绪 -> HTTP 503 + {"status": "degraded", ...}
+
+[入口] backend/server/routers/system_router.py:45  GET /api/system/discovery
+ └─ 公开能力发现接口（无需认证）
+     └─ 返回 knowledge 是否启用、CLI 支持能力、端点列表
+
+
+================================================================================
+总结：关键代码位置索引（按学习优先级排序）
+================================================================================
+
+  优先级 | 文件                                          | 行号  | 作用
+  -------|-----------------------------------------------|-------|--------------------------------------------
+  *****  | backend/server/main.py                        | 75-147| API 入口、中间件
+  *****  | backend/server/utils/lifespan.py              | 54-201| API 启动流程
+  *****  | backend/server/routers/agent_router.py        | 273-320| Chat Run HTTP 入口
+  *****  | backend/package/aap/services/run_submission_service.py    | 93-300| Run 提交统一入口
+  *****  | backend/package/aap/services/agent_request_queue_service.py|144-615| FIFO 队列核心（intake + finalize）
+  *****  | backend/package/aap/services/run_worker.py    |1233-1730| Worker 执行入口（process_agent_run）
+  ****   | backend/package/aap/services/chat_service.py  | 938-1370| LangGraph 执行流
+  ****   | backend/server/routers/auth_router.py         | 220-330| 登录主链路
+  ***    | backend/server/routers/__init__.py            | 26-65 | 全部路由注册
+  ***    | backend/package/aap/services/run_worker.py    | 649-755| Run 状态机（mark_running/terminal）
+  ***    | backend/package/aap/services/run_worker.py    | 756-790| 后台收敛任务
+  **     | backend/server/routers/chat_router.py         | 248-345| 会话线程管理
+  **     | backend/server/routers/system_router.py       | 27-306| 健康检查 + 配置
+
+================================================================================
+推荐学习顺序
+================================================================================
+
+  main.py -> lifespan.py -> agent_router.py 的 create_agent_run
+  -> run_submission_service.py -> agent_request_queue_service.py 的
+  intake_request/finalize_intake -> run_worker.py 的 process_agent_run
+
+  这是最核心的调用路径，从 HTTP 请求到 Agent 执行完整体验了一遍。
+
+================================================================================

@@ -1,15 +1,31 @@
 """AgentRun lifecycle service.
 
-This module owns the durable ``AgentRun`` contract: validating the run scope,
-persisting the input message, creating the run row, enqueueing worker execution,
-streaming run events, loading final results and requesting cancellation.
+【模块职责】AgentRun 的 **生命周期编排层**（Run 创建 → 入队 → 事件流 → 结果查询 → 取消）。
 
-Keep source-specific orchestration outside this file. Normal chat, external
-invocation and subagent tools may all create AgentRun records, but each caller
-should translate its own request shape into this module's public run APIs first.
-The worker then executes every run through the same queue and ``chat_service``
-runtime path, so this module must not depend on agent-call, evaluation or
-subagent presentation details.
+本模块是 AgentRun 持久化契约的唯一所有者，负责：
+  1. Run 创建边界校验（幂等性检查 + 同 agent+thread 串行约束）
+  2. 输入消息持久化（AgentRunInputMessage → Message 表）
+  3. AgentRun 行创建 + 入队（调用 run_queue_service.get_arq_pool().enqueue_job）
+  4. Run 事件流（SSE 拉取端点的事件查询逻辑）
+  5. 终态结果查询（get_agent_run_view / get_agent_run_progress）
+  6. 取消请求（publish_cancel_signal）
+
+【设计原则】
+  本模块 **故意** 不感知调用来源。Normal chat（前端）、外部 API、subagent tool
+  都可能创建 AgentRun，但每个调用方应先把自己的请求翻译成这个模块的公共 API 再调。
+  Worker 端（run_worker）执行所有 Run 都走同一条路径（ARQ 队列 → chat_service），
+  所以这个模块绝对不能依赖 agent-call / evaluation / subagent 的展示细节。
+
+调用入口（创建侧）：
+  - run_submission_service.submit_run_command → prepare_agent_run_creation_scope / persist_agent_run_record / enqueue_agent_run
+  - subagent_run_service.SubagentRunService.start → 同上（委托本模块）
+  - agent_router（API 层）→ create_agent_run → submit_run_command → 本模块
+
+调用入口（查询侧）：
+  - agent_router.stream_agent_run_events → list_run_stream_events（Redis Stream 拉取）
+  - agent_router.get_agent_run_result → get_agent_run_view（Run 终态结果）
+  - agent_router.get_agent_run_progress → get_agent_run_progress（Run 中间进度）
+  - agent_router.cancel_agent_run → publish_cancel_signal（发布取消信号）
 """
 
 from __future__ import annotations
@@ -529,7 +545,19 @@ async def _commit_and_enqueue(db: AsyncSession, run_id: str) -> None:
 
 @dataclass(frozen=True)
 class AgentRunCreationScope:
-    """run 创建前置校验后的数据库作用域，避免和 Agent runtime context 混淆。"""
+    """Run 创建前置校验后的"已解析作用域"。
+
+    prepare_agent_run_creation_scope 一次性完成所有前置准备（加载 agent、校验 conversation、
+    幂等性检查、active run 冲突检查）后，把结果打包进这个 scope 返回。
+    调用方直接消费 scope 里的字段，不需要再重复查 DB。
+
+    Attributes:
+        conversation: 已锁定（SELECT FOR UPDATE）的 Conversation 行
+        agent_item: Agent 记录（含 config_json）
+        agent_backend: Agent 实现实例（BaseAgent 子类）
+        existing_run: 幂等命中的已有 Run（非 None 时直接用，不新建）
+        parent_run: 父 Run 记录（subagent 场景才有值）
+    """
 
     conversation: Any
     agent_item: Any
@@ -643,11 +671,28 @@ async def persist_agent_run_record(
     created_by_run_id: str | None = None,
     subagent_thread_relation_id: int | None = None,
     source: str = "chat",
-    channel: str = "web",
+    channel: str = "api",
     external_id: str | None = None,
-    origin_metadata: dict[str, Any] | None = None,
+    origin_metadata: dict | None = None,
 ) -> tuple[Any, bool]:
-    """登记一条 AgentRun 并绑定已创建的输入消息，返回是否为本次新建。"""
+    """登记一条 AgentRun 并绑定已创建的输入消息，返回是否为本次新建。
+
+    执行流程：
+      1. 生成 run_id（uuid4）
+      2. db.begin_nested() —— 用 savepoint 包裹，遇到 IntegrityError 可回滚到 savepoint
+      3. AgentRunRepository.create_run —— 写入 status="queued" 的 Run 行
+      4. persisted_input_message.run_id = run_id —— 关联输入消息
+      5. db.flush() —— 让数据库分配 ID
+      6. IntegrityError 兜底 —— 其他并发请求恰好也用了相同 request_id 时，
+         查回已有 Run 返回（还是幂等的）
+
+    Returns:
+        tuple[AgentRun, bool]: (Run 实例, True=新建 / False=幂等命中已有)
+
+    调用入口：
+      - run_submission_service.submit_run_command
+      - subagent_run_service.SubagentRunService._create_run_record
+    """
     run_id = str(uuid.uuid4())
     try:
         async with db.begin_nested():
@@ -714,7 +759,38 @@ async def prepare_agent_run_creation_scope(
     created_by_run_id: str | None = None,
     subagent_thread_relation_id: int | None = None,
 ) -> AgentRunCreationScope:
-    """校验 run 创建作用域，加载对话、智能体、后端和幂等状态，并拒绝同线程并发写入。"""
+    """校验 Run 创建作用域——一次性完成所有前置检查，返回 AgentRunCreationScope。
+
+    这是 Run 创建链路中 **最重要的边界校验函数**，负责：
+      1. 加载并锁定 conversation（SELECT FOR UPDATE）—— 同一 thread 的并发请求串行化
+      2. 校验 conversation 存在性 + agent_slug 绑定（已有线程不能切换 agent）
+      3. 加载 agent 记录 + backend 实现
+      4. 幂等性检查：按 request_id 查已有 Run → 命中则返回 scope.existing_run
+      5. 活跃 Run 检查：同一 conversation_thread_id 上不能有 queued/running 的 Run
+         （串行执行模型保证对话上下文不混乱）
+
+    Args:
+        agent_slug: 目标 Agent 标识
+        conversation_thread_id: 对话线程 ID（LangGraph checkpoint 键）
+        current_uid: 当前用户 ID
+        db: 数据库会话
+        request_id: 幂等请求 ID（同一 request_id 重入 → 返回已有 Run）
+        run_type: Run 类型（chat / resume / subagent）
+        agent_kind: Agent 来源（main / subagent）—— 决定 AgentRepository 查询 kind
+        created_by_run_id: 父 Run id（subagent 场景才有）
+        subagent_thread_relation_id: SubagentThread 记录 id（subagent 场景才有）
+
+    Returns:
+        AgentRunCreationScope: 已解析作用域（含 conversation + agent_item + agent_backend + existing_run）
+            如果 scope.existing_run 非 None → 调用方应直接返回，不新建 Run
+
+    Raises:
+        HTTPException: 404 对话不存在 / 409 agent 不匹配 / 409 run_busy（同线程有活跃 Run）/ 422 参数缺失
+
+    调用入口：
+      - run_submission_service.submit_run_command（主流程）
+      - subagent_run_service.SubagentRunService._create_run_record（子 Run）
+    """
     if not conversation_thread_id:
         raise HTTPException(status_code=422, detail="conversation_thread_id 不能为空")
 
@@ -802,7 +878,16 @@ async def prepare_agent_run_creation_scope(
 
 
 async def enqueue_agent_run(run_id: str) -> None:
-    """把已持久化的 run 投递到后台 worker 队列。"""
+    """把已持久化的 Run 投递到 ARQ 后台 Worker 队列。
+
+    Run 状态此时还是 "queued"，Worker 收到后会先 mark_run_running 抢占 lease 再执行。
+    job_id 固定为 f"run:{run_id}"——ARQ 会用 job_id 做幂等：同一个 job_id 重复 enqueue 会被忽略。
+
+    调用入口：
+      - run_submission_service.submit_run_command
+      - subagent_run_service.SubagentRunService.start
+      - run_worker.finally 块（dispatch 下一个排队请求）
+    """
     queue = await get_arq_pool()
     await queue.enqueue_job("process_agent_run", run_id, _job_id=f"run:{run_id}")
 
@@ -902,7 +987,28 @@ async def request_cancel_agent_run(
     db: AsyncSession,
     cascade_children: bool = False,
 ):
-    """请求取消一个 run，并可同时向仍活跃的子 run 发布取消信号。"""
+    """请求取消一个 Run，并可同时向仍活跃的子 Run 发布取消信号。
+
+    两阶段取消：
+      阶段 1（PostgreSQL）：AgentRunRepository.request_cancel_execution_tree —— CAS 把 Run 状态
+        从 queued/running 改为 cancelling（只能改自己的，cascade_children=True 时也改后代）
+      阶段 2（Redis）：publish_cancel_signal —— 对所有被标记 cancelled 的 run_id 发 Redis key + Pub/Sub
+
+    注意：PostgreSQL 的 CAS 成功了才会发 Redis 信号。如果 Run 已经是终态，CAS 会失败，
+    cancelled_ids 为空，不会发任何信号——这保证了"不重复取消"。
+
+    Args:
+        run_id: 要取消的 Run 主键
+        current_uid: 当前用户 ID
+        db: 数据库会话
+        cascade_children: True = 同时取消所有活跃的后代（subagent）Run
+
+    Returns:
+        AgentRun: 被取消的 Run 实例（已持久化）
+
+    调用入口：
+      - agent_router.cancel_agent_run → cancel_agent_run_view → request_cancel_agent_run(cascade_children=True)
+    """
     repo = AgentRunRepository(db)
     run, cancelled_ids = await repo.request_cancel_execution_tree(
         run_id=run_id,
@@ -929,7 +1035,28 @@ async def stream_agent_run_events(
     current_uid: str,
     verbose: bool = True,
 ) -> AsyncIterator[str]:
-    """按 SSE 格式读取 run 事件流；终结事件缺失时根据数据库状态补发 end。"""
+    """SSE 事件流端点——前端订阅 Run 执行事件的核心循环。
+
+    工作原理（轮询 + 心跳 + 终态兜底）：
+      1. 循环查 PostgreSQL：Run 是否存在？状态是什么？
+      2. list_run_stream_events(after_seq=last_seq) —— 从 Redis Stream 拉取新事件
+      3. 遍历事件 → yield SSE formatted JSON（每条带 event_id=seq，用于前端断线重连）
+      4. 收到 event_type="end" → 正常退出（Run 已发终态事件）
+      5. Run 已终态但没收到 "end" 事件（Worker 崩了）→ 根据 DB 状态补发一条 synthetic "end"
+      6. 每 SSE_POLL_INTERVAL_SECONDS 轮询一次；期间发心跳保持连接
+      7. 超过 SSE_MAX_CONNECTION_MINUTES → 主动断开（前端重连续上）
+
+    Args:
+        run_id: AgentRun 主键
+        after_seq: 前端传来的游标（上次收到的最后一条事件的 seq）；"0-0" 表示从头读
+        current_uid: 当前用户（权限校验——只能读自己的 Run）
+        verbose: True = 完整 envelope；False = 压缩（给 subagent 内部工具用）
+
+    Yields:
+        str: SSE 格式的事件字符串（event: {event_type}\\nid: {seq}\\ndata: {json}\\n\\n）
+
+    调用入口：agent_router.stream_agent_run_events —— FastAPI StreamingResponse 端点
+    """
     started_at = utc_now_naive()
     last_heartbeat_ts = started_at
 

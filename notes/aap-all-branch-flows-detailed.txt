@@ -1,0 +1,804 @@
+================================================================================
+AAP 项目完整分支流程清单
+================================================================================
+
+
+================================================================================
+一、主流程：Agent Run 生命周期核心链路
+================================================================================
+
+
+--------------------------------------------------------------------------------
+流程 1：Web Chat 提交普通对话 Run
+--------------------------------------------------------------------------------
+
+原理和作用：
+  前端用户在网页对话框输入消息后，通过 HTTPS POST 请求触发 Agent 执行。这是
+  最核心最常用的链路，负责把一条用户消息变成一个正在运行的 AgentRun。
+
+起始位置：
+  POST /api/agent/runs  ——  backend/server/routers/agent_router.py:273
+
+执行过程：
+  1. 前端组装请求体（agent_slug、thread_id、query 文本、可选图片内容、
+     queue_policy），POST 到 /api/agent/runs。
+
+  2. create_agent_run 路由函数接收请求，先判断 payload 里有没有 resume 字段
+     （resume 流程走另一条分支，见流程 7）。
+
+  3. 普通 chat 路径：生成 request_id（客户端没传就自动 UUID），把 query +
+     image_content 封装成 AgentRunInputMessage 对象。
+
+  4. 调用 submit_run_command
+     （backend/package/aap/services/run_submission_service.py:93），
+     把所有参数打包成不可变的 RunSubmissionCommand 对象。
+
+  5. submit_run_command 内部依次做：
+     - 校验 RunOrigin（source/channel 非空且长度合规）。
+     - 用 AgentRepository 按 slug 查 Agent（校验用户对该 Agent 的可见性）。
+     - request_id 幂等性检查：先查 AgentRunRequest 表，再查 AgentRun 表，
+       确保同一个 request_id 没被用来请求不同 Agent/线程。
+     - 幂等命中 → 直接返回已有 run 的信息（不重复创建）。
+     - 幂等未命中 → 往下走。
+
+  6. 调用 intake_request（agent_request_queue_service.py:144）进入队列
+     决策逻辑（详见流程 2）。
+
+  7. intake_request 返回后，调用 finalize_intake 提交数据库事务，并把任务
+     投递到 ARQ Redis 队列。
+
+  8. 同步返回给前端：包含 request_id、status（dispatched / queued /
+     rejected）、run_id、stream_url 等。
+
+
+--------------------------------------------------------------------------------
+流程 2：Request 入队决策（intake_request）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  同一个用户对同一个 Agent 在同一个线程里的所有请求，构成一条 FIFO 队列。
+  同一时刻队列里只能有一个 AgentRun 在执行。入队决策负责判断新请求是立即
+  执行、排队等、还是被拒绝。
+
+起始位置：
+  agent_request_queue_service.py:144（由流程 1 的 submit_run_command 调用）
+
+执行过程：
+  1. 校验 queue_policy 合法性（只支持 enqueue / reject / steer）。
+
+  2. 再次幂等检查（竞态窗口内同一个 request_id 可能已被并发请求处理）。
+
+  3. 在数据库里 SELECT ... FOR UPDATE 锁定目标 Conversation 行，防止并发入队
+     冲突。
+
+  4. 查三件事：
+     - 队列头有没有已 queued 但还没派发的 Request。
+     - 有没有正在运行的活跃 AgentRun（queued/dispatched/running）。
+     - 最新 Run 的状态是不是 interrupted（如果是说明 Agent 正在等人回复，
+       此时需要特殊处理）。
+
+  5. 根据 queue_policy 做决策：
+     - reject：发现有活跃 Run 且自己排不到队头 → 直接标记 rejected 返回。
+     - steer：如果当前有活跃 Run 且它是"正常运行中" → 拒绝（steer 只在被
+       引导方处于可接替状态时才生效）；如果活跃 Run 是 interrupted → steer
+       请求可以接替执行。
+     - enqueue（默认）：正常入队排队。
+
+  6. 创建 AgentRunRequest 记录 + Message 记录（flush 到数据库但不 commit）。
+
+  7. 调用 _dispatch_ready_head：检查队列头是否具备立即派发条件（没有活跃 Run
+     挡路）。
+
+  8. 如果可以派发 → 调 _dispatch_locked_head 创建 AgentRun（状态置为
+     dispatched），返回 status=dispatched、run_id。
+
+  9. 不能立即派发 → 返回 status=queued 和 queue_position（队内位置）。
+
+
+--------------------------------------------------------------------------------
+流程 3：AgentRun 派发 + ARQ Worker 执行
+--------------------------------------------------------------------------------
+
+原理和作用：
+  把数据库里状态为 dispatched 的 AgentRun 任务，投递到 ARQ 异步任务队列。
+  ARQ Worker 从 Redis 取任务，恢复运行环境，执行 LangGraph 图流。
+
+起始位置：
+  process_agent_run  ——  backend/package/aap/services/run_worker.py:1233
+
+执行过程：
+  1. 派发前（由 finalize_intake 触发）：向 ARQ 队列 aap-agent-run 投递一个
+     job，参数就是 run_id。
+
+  2. Worker 取任务：ARQ Worker 从 Redis 队列拿到 job，调用
+     process_agent_run(ctx, run_id)。
+
+  3. 步骤 1 —— 加载 Run + 边界检查：
+     - 从数据库查 AgentRun。
+     - 如果 Run 已经是终态（completed/failed/cancelled/interrupted），说明
+       可能是重试时发现上次已完成 → 收敛所有活跃后代 Run（subagent 防止
+       僵尸）→ 发一条 end 事件 → 如果是 completed 则自动派发下一个排队请求
+       → return。
+     - 如果 Run 有 runtime_cleanup_pending 标记 → 让 ARQ 重试（等 runtime
+       清理完再执行）。
+
+  4. 步骤 2 —— CAS 抢占 lease：用 mark_run_running 做乐观锁（状态从
+     dispatched 原子变为 running，同时记录 worker_id 和 lease_expire_at）。
+     如果失败说明被别的 Worker 抢走了 → 放弃。
+
+  5. 步骤 3 —— 校验所有输入：
+     - 检查 input_payload 是 dict、runtime 子对象也是 dict。
+     - 从数据库加载 input_message（AgentMessage 表）。
+     - 校验 run_type 是 chat / resume / subagent 之一。
+     - 加载用户（auth 模块取当前用户身份）。
+     - 校验 runtime/workdir 归属（确保 sandbox 目录是当前用户的）。
+
+  6. 步骤 4 —— persist_run_manifest 固化运行清单：把 Agent 配置快照、模型
+     规格、工具集等 write-once 存到数据库。一旦固化失败，执行永远不能开始。
+
+  7. 复查取消信号（固化期间用户可能点了取消）。
+
+  8. 步骤 5 —— RunContext.start()：启动两个后台协程 —— 取消监控协程（查数据库
+     里的 cancelled 标记）+ 心跳续租协程（每 N 秒更新 lease_expire_at，防止
+     lease 过期被别的 Worker 抢走）。
+
+  9. 步骤 6 —— 发 metadata 事件：先把 Run 的基本信息（agent_slug、thread_id、
+     run_type、source 等）发到事件流，前端用来做展示初始化。
+
+  10. 步骤 7 —— 构造 LangGraph 执行流：
+      - run_type 是 chat 或 subagent → 调 stream_agent_chat
+        （chat_service.py:938）。
+      - run_type 是 resume → 调 stream_agent_resume
+        （chat_service.py:1372）。
+      - 两者都返回一个 async generator，每次 yield NDJSON bytes。
+
+  11. 步骤 8 —— 消费 stream（可取消迭代器）：
+      - 用 _consume_stream_with_cancel 包一层：每次同时等"下一个 chunk"和
+        "取消信号"，谁先来处理谁。
+      - 收到 chunk 后：
+        - loading 状态 → 放进 ChunkedEventWriter 缓冲（400ms / 800字符 阈值
+          触发 flush）。
+        - 其他状态 → 先 flush 缓冲（保证 loading 在前面到达），然后映射成事件
+          流类型（loading → loading_event、tool_call → tool_call_event 等）。
+        - 如果目标 thread_id 和主 thread_id 不一样 → 说明是 subagent 的
+          chunk，只发事件流，不影响主 Run 状态。
+        - 如果是主 Run 自己的终态状态（finished / error / interrupted）→
+          走终态判断逻辑。
+
+  12. 步骤 9 —— 终态分支处理：
+      - finished → 调 _finish_run 把状态 CAS 成 completed，flush 后代 Run，
+        清理 sandbox runtime，发 interrupt 事件 + end 事件。
+      - error → 调 _finish_run 把状态 CAS 成 failed，先发 error 事件再发 end
+        事件。
+      - interrupted → 区分是"用户取消"还是"Agent 自中断"。用户取消 → cancelled；
+        Agent 主动中断 → interrupted（等人类处理后 resume）。
+      - pending_interrupt（人类问题/工具审批）→ 标记 Run 为 interrupted，等
+        用户后续 resume。
+      - 兜底：stream 循环正常结束但没显式终态 → 构造伪 finished chunk，兜底
+        CAS 成 completed。
+
+  13. 步骤 10 —— 异常处理分支：
+      - CancelledError：检查是用户主动取消（PostgreSQL 已标记 cancelled）还是
+        基础设施中断（Worker 被 signal 终止）。用户取消 → 走 _finish_user_cancel
+        发 interrupt + end。基础设施中断 → 释放 lease 让别的 Worker 重试
+        （Run 回到 QUEUED）。
+      - RuntimeCleanupPendingError：显式透传给 ARQ 重试。
+      - ExceptionGroup / Exception：转成 worker_error，标记 failed，发
+        error + end。
+
+  14. 步骤 11 —— finally 收尾：
+      - run_ctx.close()（停掉心跳协程）。
+      - 收敛所有活跃后代 Run（subagent 跑完了，确保父 Run 不会等一个已经僵尸
+        的子 Run）。
+      - 清 cancel signal。
+      - 如果是 completed / cancelled / failed / interrupted，派发下一个排队
+        请求（dispatch_next_request）。
+
+
+--------------------------------------------------------------------------------
+流程 4：LangGraph 流式执行（stream_agent_chat）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  Worker 构造 LangGraph StateGraph 实例，设置 PostgreSQL Checkpointer 做状态
+  持久化，然后用 astream_events_as_json 逐事件流式执行。这是真正调用大模型、
+  加载工具、读写知识库的核心环节。
+
+起始位置：
+  chat_service.py:938（由流程 3 的步骤 7 调用）
+
+执行过程：
+  1. 加载 Agent 配置（system prompt、工具列表、知识库引用、模型配置）。
+
+  2. 用 PostgreSQL 的 AsyncPostgresSaver 做 LangGraph 的 Checkpointer，绑定到
+     conversation_thread_id。这样同一个线程的对话历史会被自动恢复。
+
+  3. 构建 LangGraph 的 RunnableConfig：thread_id、run_id、model_spec、
+     tool_approval_mode、runtime_scope_id（决定 sandbox 目录）。
+
+  4. 初始化 sandbox runtime（如果还没初始化）：调用 sandbox provider 创建隔离
+     的文件系统目录（工作区）。
+
+  5. 设置中间件链：包括 subagent 任务中间件（检测工具调用是否要创建子 Agent）、
+     知识库检索中间件、工具审批中间件。
+
+  6. 启动 LangGraph 的 astream_events_as_json，开始执行图流。每次 yield 的
+     NDJSON chunk 包含：
+     - event（on_chat_model_start / on_tool_start / on_tool_end / on_chain_end
+       等）。
+     - status（loading / finished / error / interrupted /
+       ask_user_question_required / human_approval_required）。
+     - 工具调用详情（tool_name、args、result）。
+
+  7. Agent 在图流中做的事（简化）：
+     - 把对话历史塞进大模型 prompt。
+     - 大模型决定要不要调用工具（搜索知识库、执行代码、浏览器访问、创建子
+       Agent 等）。
+     - 工具返回结果后，大模型继续思考。
+     - 如果需要人类回答问题/审批工具 → 发送 ask_user_question_required /
+       human_approval_required 状态并中断。
+     - 最终大模型输出最终答案 → 发送 finished 状态。
+
+  8. stream_agent_resume 类似，但输入是 resume_input（人类的回答/审批决定）+
+     已有的 thread state。
+
+
+================================================================================
+二、分支流程：特殊运行时场景
+================================================================================
+
+
+--------------------------------------------------------------------------------
+流程 5：Resume 恢复执行
+--------------------------------------------------------------------------------
+
+原理和作用：
+  当 Agent 因 ask_user_question_required 或 human_approval_required 中断后，
+  用户给出了回答或审批决定，需要从 interrupted 状态恢复执行。Resume 会恢复
+  LangGraph 的 checkpoint 状态，把人类回答作为输入继续往下走。
+
+起始位置：
+  路由层：同流程 1 的 POST /api/agent/runs，但 payload.resume 不为 None。
+  Worker 层：流程 3 的步骤 7a，run_type=="resume" 时调 stream_agent_resume。
+
+执行过程：
+  1. 前端从 Run 的 interrupted 状态看到有问题待回答，提交 resume 请求（包含
+     resume 输入 + 原 run_id 或 thread_id）。
+
+  2. 路由层 create_agent_run 检测到 payload.resume 不为 None → 不走
+     submit_run_command（不创建新的 Request/入队），而是直接调
+     create_agent_run_view。
+
+  3. create_agent_run_view：
+     - 校验目标 Run 存在且状态是 interrupted。
+     - 校验 resume 输入格式正确。
+     - 创建新的 AgentRun，run_type="resume"，created_by_run_id 指向前一个
+       interrupted 的 Run。
+     - AgentRun 的 input_payload 里包含 resume 输入内容。
+     - 直接 enqueue 到 ARQ（跳过正常入队决策）。
+
+  4. Worker 拿到任务，run_type=="resume" → 调 stream_agent_resume。
+
+  5. stream_agent_resume 从 LangGraph checkpointer 加载原来的 thread state，
+     把 resume_input 作为新的 HumanMessage 注入，继续执行图流。
+
+
+--------------------------------------------------------------------------------
+流程 6：取消流程（cancel）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  分两种场景 —— 取消一个正在排队但还没执行的 Request，或者取消一个正在运行的
+  AgentRun。前者简单直接（从队列移除 + 标记 Request cancelled）；后者复杂
+  （需要通知 Worker 停止 + 等待 Worker 响应 + 处理竞态）。
+
+起始位置：
+  排队中取消：POST /api/agent/requests/{request_id}/cancel
+              → agent_request_queue_service.py:747
+  运行中取消：POST /api/agent/runs/{run_id}/cancel
+              → agent_run_service.py
+
+执行过程（排队中取消）：
+  1. 前端点"取消"按钮，调 cancel 接口。
+
+  2. cancel_queued_request 查 Request 表，校验用户归属。
+
+  3. 如果 Request 状态是 queued → CAS 改成 cancelled，同时标记关联的 Message
+     为 cancelled。
+
+  4. 从队列快照里移除。返回 status="cancelled"。
+
+执行过程（运行中取消）：
+  1. 前端调 POST /api/agent/runs/{run_id}/cancel。
+
+  2. 后端先把 Run 的 cancel_requested 字段设为 True（PostgreSQL CAS）。
+
+  3. 发一个取消事件到事件流。
+
+  4. Worker 的取消监控协程（RunContext 启动的那个）检测到 cancel_requested=True
+     → 触发 asyncio.CancelledError。
+
+  5. CancelledError 被流程 3 的步骤 10a 捕获：
+     - flush 已缓冲的 loading 事件（让用户看到已生成的内容）。
+     - 调 _finish_user_cancel → CAS 状态为 cancelled，清理 sandbox runtime。
+     - 发 interrupt 事件（reason=cancelled）+ end 事件。
+
+  6. 如果 Worker 已经在 lease 续期时失败（被别的 Worker 抢走了）→ 放弃，让新
+     Worker 处理。
+
+
+--------------------------------------------------------------------------------
+流程 7：Steer 引导请求（插队）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  steer 是一种特殊的队列策略。当用户认为当前正在运行的 Run 方向不对，想让新
+  的请求"接管"时，用 steer。steer 不是插队执行（那样会造成并发问题），而是
+  标记新 Request 为"引导请求"，让它在队列中排在最前面，一旦当前 Run 结束就
+  立刻执行。
+
+起始位置：
+  POST /api/agent/requests/{request_id}/steer
+  → agent_request_queue_service.py:426
+
+执行过程：
+  1. 前端调 steer 接口，传入 request_id（不是队列里的 Request，是当前活跃 Run
+     所属的 Request）。
+
+  2. steer_queued_request：
+     - 校验用户归属。
+     - 查当前队列状态（活跃 Run + 队列中所有 Request）。
+     - 如果活跃 Run 存在 → 把它的状态标记为 steer_requested（Agent 自己在下
+       一个 checkpoint 会收到 steer signal，可能主动中断）。
+     - 创建一个新的 steer 类型的 Request 入队，标记为引导请求。
+
+  3. steer Request 在队列中位置是"仅次于队头" —— 原来的队头如果也是 steer，
+     后入的排它后面；正常入队的都排在 steer 之后。
+
+  4. 当活跃 Run 结束后，dispatch_next_request 取队头 → steer Request 最先被
+     派发。
+
+
+--------------------------------------------------------------------------------
+流程 8：Subagent 子 Agent 调用
+--------------------------------------------------------------------------------
+
+原理和作用：
+  Agent 在执行中可以通过"调用子 Agent 工具"创建一个独立的 AgentRun。子 Run
+  有自己的 conversation thread、自己的 sandbox runtime、自己的 LangGraph
+  state。父 Run 会等子 Run 完成，拿到结果后继续。这是实现"多智能体协作"和
+  "任务分解"的核心机制。
+
+起始位置：
+  subagent_run_service.py:135 的 SubagentRunService，
+  由 subagent_task 中间件触发。
+
+执行过程：
+  1. 父 Agent 的 LangGraph 图流执行过程中，大模型决定调用 "run_subagent"
+     工具，传入子 Agent 的 slug、任务描述、工作目录等参数。
+
+  2. subagent_task 中间件（agent_run_service.py:82）拦截这个工具调用。
+
+  3. 中间件调 SubagentRunService.start：
+     - 创建独立的 conversation thread（父 thread_id 会记录在子 thread 的
+       parent_thread_id 字段）。
+     - 创建 AgentRun，run_type="subagent"，created_by_run_id 指向父 Run，
+       meta 里带上 parent_thread_id。
+     - 子 Run 的工作目录绑定到父 Run 工作目录下的一个子目录。
+     - enqueue 到 ARQ（和普通 Run 一样进入 Worker 流程）。
+
+  4. 子 Run 被 Worker 取到后，流程和普通 Run 基本一致（走流程 3），区别是：
+     - run_type="subagent"，meta 里多了 parent_thread_id。
+     - 不拥有独立的 sandbox 根目录，复用父目录下的子目录。
+     - 执行完毕后，发 tool_call 结果事件回父 Run 的事件流。
+
+  5. 父 Run 的 subagent_task 中间件在工具调用点等待子 Run 完成 → 拿到子 Run
+     的最终输出（RunResult 对象）→ 把结果作为 tool_result 注入父 Agent 的
+     prompt，父 Agent 继续往下执行。
+
+  6. 父 Run 结束时，_finish_execution_tree_children 确保所有子 Run 也被收敛
+     （如果有子 Run 还在跑，父 Run 不会终态）。
+
+
+--------------------------------------------------------------------------------
+流程 9：事件流推送（SSE）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  前端需要实时看到 Agent 执行中的每一步（thinking、tool_call、结果、loading、
+  error 等）。后端用 Redis Stream 做事件中转，AgentRun 执行时逐事件写入，前端
+  通过 SSE（Server-Sent Events）长连接实时消费。
+
+起始位置：
+  GET /api/agent/runs/{run_id}/events
+  → stream_run_events → stream_agent_run_events
+
+执行过程：
+  1. Worker 在执行过程中，每产生一个事件（metadata / loading / tool_call /
+     interrupt / error / end），都调 append_run_stream_event 写入 Redis
+     Stream。Stream key 是 run:{run_id}:events，每个事件有递增的 seq
+     （counter 生成）。
+
+  2. 前端打开 SSE 连接到 /api/agent/runs/{run_id}/events。
+
+  3. stream_agent_run_events 内部用 Redis XREAD BLOCK 阻塞等待新事件（每次
+     block 30 秒超时）。
+
+  4. 收到事件后按 event: + id（seq）+ data:（JSON）格式推送到 SSE 流。
+
+  5. 支持断线续传：前端带上 Last-Event-ID header 或 after_seq query 参数，
+     后端从那个 seq 之后继续读。
+
+  6. 有心跳机制：超过 SSE_HEARTBEAT_SECONDS（默认 15 秒）没事件，推一条
+     comment 类型的心跳，防止中间层断连。
+
+  7. 连接超过 SSE_MAX_CONNECTION_MINUTES（默认 30 分钟）自动关闭。
+
+
+--------------------------------------------------------------------------------
+流程 10：Continue 手动派发
+--------------------------------------------------------------------------------
+
+原理和作用：
+  如果某个队列里有 queued 的 Request 但当前没有活跃 Run，理论上
+  dispatch_next_request 会自动派发。但如果因为某种原因自动派发没触发
+  （比如 Worker 崩溃、ARQ 丢了 job），用户可以手动调 continue 接口强制
+  派发队头请求。
+
+起始位置：
+  POST /api/agent/thread/{thread_id}/requests/continue
+  → agent_request_queue_service.py 的 continue_thread_queue
+
+执行过程：
+  1. 前端点击"继续"按钮。
+
+  2. 后端查队列快照，找到队头 queued 的 Request。
+
+  3. 校验没有活跃 Run。
+
+  4. 调 finalize_dispatch 创建 AgentRun 并投递 ARQ。
+
+  5. 返回 run_id 和 request_id。
+
+
+================================================================================
+三、知识库相关流程
+================================================================================
+
+
+--------------------------------------------------------------------------------
+流程 11：知识库创建
+--------------------------------------------------------------------------------
+
+原理和作用：
+  用户创建一个知识库，指定知识库类型（当前主要是 Milvus 向量库）、绑定 LLM
+  模型（用于图谱构建等需要大模型的环节）、权限设置（公开/私有、可访问人员）。
+  知识库是文档容器，也是 RAG 检索的入口。
+
+起始位置：
+  POST /api/knowledge/databases  →  knowledge_base.create_database
+
+执行过程：
+  1. 前端调创建知识库接口，传入 name、description、llm_model_spec、
+     share_config。
+
+  2. 后端做：
+     - 校验知识库名称唯一性。
+     - 在 PostgreSQL 的 knowledge_bases 表创建记录。
+     - 如果是 Milvus 类型 → 在 Milvus 里创建对应的 Collection（向量存储）。
+     - 初始化 Neo4j 节点（如果开启了图谱功能）。
+
+  3. 返回 kb_id。
+
+
+--------------------------------------------------------------------------------
+流程 12：文档上传 + 解析 + 索引（三步流水线）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  文档入库是一个三步流水线：上传 → 解析 → 索引。每一步可以手动触发也可以批量
+  触发。中间状态：uploaded →（解析）→ parsed →（索引）→ indexed。
+
+起始位置：
+  上传：POST /api/knowledge/databases/{kb_id}/documents/add
+  解析：POST /api/knowledge/databases/{kb_id}/documents/parse
+  索引：POST /api/knowledge/databases/{kb_id}/documents/index
+
+执行过程（上传 add）：
+  1. 前端选择文件上传，文件先存到 MinIO 对象存储。
+
+  2. 在 PostgreSQL 的 knowledge_documents 表创建记录，状态 uploaded。
+
+  3. 可选：直接触发解析（auto_parse=true）。
+
+执行过程（解析 parse）：
+  1. 从 MinIO 下载文件。
+
+  2. 用 OCR / 抽文本引擎（根据文件类型选择引擎）解析成纯文本 Markdown。PDF
+     可能走专门的 OCR 引擎（如 marker），图片走多模态 OCR。
+
+  3. 文本保存到 PostgreSQL 的 parsed_content 字段，状态变为 parsed。
+
+  4. 可选：直接触发索引。
+
+执行过程（索引 index）：
+  1. 把 parsed_content 按分块预设（chunking preset）切成多个 chunk（大小、
+     重叠、分块策略可配）。
+
+  2. 每个 chunk 生成向量（用 Embedding 模型）。
+
+  3. chunk 文本 + 向量存入 Milvus。
+
+  4. 可选：如果知识库开启了图谱 → 触发图谱构建（流程 13）。
+
+  5. 文档状态变为 indexed。
+
+
+--------------------------------------------------------------------------------
+流程 13：知识图谱构建
+--------------------------------------------------------------------------------
+
+原理和作用：
+  在分块索引的基础上，对每个 chunk 做实体和关系抽取（调用 LLM），把抽取出的
+  三元组（实体-关系-实体）存入 Neo4j 和对应的 Milvus Graph Collection。构建
+  好的图谱支持图增强检索（graph-enhanced retrieval）。
+
+起始位置：
+  POST /api/knowledge/databases/{kb_id}/graph-build/index
+  → milvus_graph_service
+
+执行过程：
+  1. 后端从 PostgreSQL 查出所有 indexed 状态的文档的 chunks。
+
+  2. 对每个 chunk（或 batch chunks）：
+     - 用 LLM（按知识库绑定的 llm_model_spec）做实体识别 + 关系抽取。
+     - 把 chunk 文本作为 prompt 输入，让 LLM 输出结构化的实体列表和关系三元组
+       列表。
+     - 对实体名称做规范化（同义词合并、大小写统一、去空格）。
+
+  3. 实体入库：存入 Neo4j（graph 节点）+ Milvus Graph Collection（向量 +
+     属性）。
+
+  4. 三元组入库：存入 Neo4j（关系边）+ Milvus Graph Collection。
+
+  5. 更新知识库的 graph_build_status（pending → running → completed）。
+
+  6. 构建完成后，Agent 的 RAG 检索就能同时用向量召回和图增强召回（流程 14）。
+
+
+--------------------------------------------------------------------------------
+流程 14：RAG 检索增强（Agent 调用知识库）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  Agent 执行过程中，当工具调用涉及知识库检索时，后端从向量库 + 图谱库检索
+  相关内容，把检索到的 chunks 拼进 prompt，让 Agent 基于这些文档内容回答问题。
+
+起始位置：
+  Agent LangGraph 图流中，RAG 工具被调用时
+  → milvus.py 的 _retrieve / _retrieve_graph_chunks
+
+执行过程：
+  1. Agent 调用 RAG 工具，传入知识库 ID 和用户 query。
+
+  2. 可选：对 query 做 query rewrite（用 LLM 改写成更适合检索的形式）。
+
+  3. 基础向量召回：query embedding → Milvus 向量相似度搜索，取 top-K chunks。
+
+  4. 图增强召回（如果知识库开启了图谱）：
+     - query embedding → 检索相关实体节点（Milvus Graph Collection）。
+     - 从实体节点出发，Neo4j 图遍历（BFS/DFS，深度和节点数可配）。
+     - 把图遍历到的实体对应的 chunk ID 关联出来。
+     - 融合基础召回和图召回的 chunks（按权重打分）。
+
+  5. 对召回的 chunks 做 rerank（可选，用 reranker 模型重排序）。
+
+  6. 把排好序的 chunks 文本拼接成 context，返回给 Agent。
+
+  7. Agent 把 context + 用户问题 + 对话历史拼成完整 prompt → 大模型生成
+     回答。
+
+
+================================================================================
+四、Viewer / 文件系统 / 附件流程
+================================================================================
+
+
+--------------------------------------------------------------------------------
+流程 15：Viewer 文件系统浏览
+--------------------------------------------------------------------------------
+
+原理和作用：
+  Agent 执行时会在 sandbox runtime 里读写文件（写代码、生成报告、下载东西）。
+  Viewer 路由让前端可以浏览 sandbox 目录树、查看文件内容、下载、上传、创建
+  目录等。文件系统操作通过 thread_id 定位到对应的 sandbox 路径。
+
+起始位置：
+  /api/viewer/filesystem/* 路由族  →  viewer_filesystem_service
+
+执行过程：
+  1. 前端打开 Viewer，GET /viewer/filesystem/tree?thread_id=xxx&path=/。
+
+  2. 后端根据 thread_id 查到对应的 runtime/workdir 路径（通过 conversation
+     绑定的 workdir_binding）。
+
+  3. 列出该目录下的文件和子目录，返回树结构。
+
+  4. 查看文件内容 → 从 sandbox 路径读取文件，做权限校验（路径不能越界），
+     返回文本或 base64。
+
+  5. 上传文件 → 写入 sandbox 目录，返回成功。
+
+  6. 创建目录 → 在 sandbox 里 mkdir。
+
+  7. 删除文件 → sandbox 里 rm（不能删根目录和受保护的目录）。
+
+  8. 所有操作都校验 thread_id 归属（确保用户只能操作自己的 sandbox）。
+
+
+--------------------------------------------------------------------------------
+流程 16：附件处理（聊天中传文件/图片）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  用户在聊天里上传文件或图片，后端先把文件存到 MinIO，然后用 OCR/文本引擎
+  解析成 markdown，关联到 conversation thread。后续 Agent 执行时可以把这些
+  附件作为上下文使用。
+
+起始位置：
+  POST /api/chat/upload-tmp-attachment  →  attachment_service.py:279
+
+执行过程：
+  1. 前端上传文件 → 后端存到 MinIO 的临时 bucket。
+
+  2. 可选：立即调 OCR 服务解析成 markdown → 存到 MinIO 的正式 bucket。
+
+  3. 前端确认附件归属到某个 thread → 在 PostgreSQL 的 thread_attachments 表
+     创建记录（关联 thread_id + minio_source）。
+
+  4. Agent 执行时，input_message 的 metadata 里带 attachment_file_ids →
+     Worker 从这些 ID 查到 MinIO 源 → 读取解析后的 markdown → 拼进 Agent
+     的上下文。
+
+
+================================================================================
+五、启动/恢复流程
+================================================================================
+
+
+--------------------------------------------------------------------------------
+流程 17：服务启动初始化（Lifespan）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  FastAPI 应用启动时，需要初始化 Agent 管理器、模型缓存、数据库连接、内置
+  技能、Skill Provider 等。否则 Agent 执行时会找不到配置。
+
+起始位置：
+  lifespan.py:224 的 lifespan async context manager
+
+执行过程：
+  1. 启动 PostgreSQL 连接池。
+
+  2. 启动 Redis 连接。
+
+  3. 启动 MinIO 客户端。
+
+  4. 初始化 LangGraph Checkpointer（AsyncPostgresSaver）。
+
+  5. recover_pending_dispatches：从 PostgreSQL 查出所有状态为 dispatched /
+     running 但 Worker lease 已过期的 AgentRun → 让这些 Run 回到 queued →
+     重新投递 ARQ。这是防止 Worker 崩溃后任务卡死的恢复机制。
+
+  6. initialize_builtin_skills：从文件系统扫描内置 Skill 定义（Python 模块）
+     → 注册到 Skill Registry。
+
+  7. initialize_default_agents：从数据库加载所有 Agent 配置 → 注册到
+     AgentManager。
+
+  8. initialize_model_providers：从数据库加载模型 Provider 配置 → 拉取
+     Provider 的可用模型列表 → 缓存到内存。
+
+  9. initialize_model_cache：预热常用模型的 Embedding/Rerank 配置。
+
+  10. 应用就绪，开始接收请求。
+
+
+--------------------------------------------------------------------------------
+流程 18：ARQ Worker 启动
+--------------------------------------------------------------------------------
+
+原理和作用：
+  Worker 是独立进程（不和 Web Server 跑在一起），负责消费 ARQ Redis 队列里
+  的 AgentRun 任务。Worker 启动时需要建立连接，注册 job handler，然后开始循环
+  拉取任务。
+
+起始位置：
+  ARQ Worker 的 process_agent_run handler 注册
+  （在 WorkerSettings.functions 列表里）
+
+执行过程：
+  1. Worker 进程启动 → 连接 Redis、PostgreSQL。
+
+  2. 注册 process_agent_run 作为唯一的 job handler。
+
+  3. 进入循环：从 Redis 队列 pop 一个 job → 调 process_agent_run(ctx,
+     run_id) → 处理完毕后 pop 下一个。
+
+  4. 如果 job 抛异常 → ARQ 根据重试策略决定是否重试
+     （RuntimeCleanupPendingError 直接重试，CancelledError 释放 lease 让
+     Run 回到 queued 后重试，其他异常不可重试）。
+
+
+================================================================================
+六、其他辅助流程
+================================================================================
+
+
+--------------------------------------------------------------------------------
+流程 19：Agent Call HTTP API（同步/异步调用）
+--------------------------------------------------------------------------------
+
+原理和作用：
+  提供 OpenAI-compatible 的 Agent 调用接口，供外部系统（比如 CI/CD、自动化
+  脚本、其他服务）调用 Agent。支持同步等待结果和异步只拿 run_id 两种模式。
+
+起始位置：
+  POST /api/agent-invocation/agent-call/runs
+  → agent_invocation_call_router.py:61
+
+执行过程：
+  1. 外部系统 POST 请求，传 agent_slug + messages（取最后一条 user 消息作为
+     输入）+ async_mode。
+
+  2. 调 submit_run_command（和 Web Chat 同一个入口）创建 Request + AgentRun
+     并入队。
+
+  3. 如果是 async_mode → 直接返回 run_id + status。调用方后续可以
+     POST /runs/result 读结果。
+
+  4. 如果是同步模式（默认）→ 调 await_agent_run_result 阻塞等待（有超时，
+     默认 N 秒），等待 Worker 执行完毕后返回最终结果。
+
+  5. 同步模式下 queue_policy 强制为 reject（避免外部系统等待太久）。
+
+
+--------------------------------------------------------------------------------
+流程 20：Chat / 对话历史 / Thread 管理
+--------------------------------------------------------------------------------
+
+原理和作用：
+  对话线程（Conversation Thread）是隔离对话上下文的容器。前端需要创建线程、
+  列出自己的所有线程、查看某线程的历史消息、删除线程、标记已读等。
+
+起始位置：
+  /api/chat/thread/* 路由族
+
+执行过程：
+  - 创建线程：POST /chat/threads → 在 PostgreSQL 创建 Conversation 记录，
+    生成 thread_id。
+  - 列出线程：GET /chat/threads → 查当前用户的所有 Conversation，按最后活跃
+    时间排序。
+  - 查看历史：GET /chat/thread/{thread_id}/history → 查 Message 表（只返回
+    已 committed 的消息，不返回 draft），按时间顺序返回。
+  - 删除线程：DELETE /chat/thread/{thread_id} → 级联删除关联的 Request、
+    Run、Message，同时清理 sandbox runtime。
+  - 标记已读：POST /chat/thread/{thread_id}/viewed → 更新 Conversation 的
+    last_viewed_at。
+
+
+================================================================================
+覆盖范围说明
+================================================================================
+
+以上 20 条分支流程覆盖：
+  - 核心运行链路（Run 提交 → 入队决策 → Worker 执行 → LangGraph 流式执行）
+  - 队列管理（入队、派发、取消、steer、continue）
+  - 特殊运行时场景（resume 恢复、运行中取消、子 Agent 协作）
+  - 事件推送（SSE 实时流）
+  - 知识库 RAG（创建、文档上传/解析/索引、图谱构建、检索增强）
+  - Viewer 文件操作
+  - 附件处理
+  - 启动恢复（Lifespan 初始化、ARQ Worker 启动、pending dispatch 恢复）
+  - 对外 API（Agent Call 同步/异步）
+  - Thread 管理（创建、列表、历史、删除）

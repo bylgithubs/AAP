@@ -946,9 +946,56 @@ async def stream_agent_chat(
     save_user_message: bool = True,
     execution_snapshot: dict | None = None,
 ) -> AsyncIterator[bytes]:
-    start_time = asyncio.get_event_loop().time()
+    """LangGraph 流式执行（全新对话 / subagent 场景）。
+
+    【下游入口】由 run_worker.process_agent_run 在步骤 7 调用（run_type == "chat" 或 "subagent" 时）。
+    此函数是 Agent 执行的核心——负责把输入消息交给 LangGraph agent graph 处理，
+    然后 NDJSON 格式输出每个中间事件（loading、agent_state、interrupt、error、finished）。
+
+    执行流程：
+      1. 内容安全检查（content_guard）
+      2. _resolve_agent_runtime —— 加载 agent 实例 + 绑定对话线程
+      3. 构建 input_context（model spec、runtime scope、workdir、tool approval 等）
+      4. 解析附件（thread 级 + request 级）
+      5. 保存用户消息到 conversation（save_user_message=True 时）
+      6. db.commit() —— 归还 DB 连接（LangGraph 执行期间不访问业务 DB）
+      7. _ensure_persistent_sandbox —— 确保 sandbox/workdir 存在
+      8. agent.graph.astream_events_as_json —— LangGraph 流式执行（核心！）
+      9. 逐事件处理 → NDJSON 输出
+     10. 终态处理（interrupt 保存 checkpoint、finished 保存 AI 消息、error 记录）
+
+    Args:
+        agent_slug: Agent 标识（agent 表的 slug 字段）
+        thread_id: 对话线程 ID（LangGraph checkpoint 键）；None 时自动生成
+        meta: run_worker 传入的执行元数据 dict（run_id, request_id, uid, worker_id, runtime_scope_id 等）
+        input_message: 封装好的输入消息（AgentRunInputMessage，含 content/image_content/message_type）
+        current_user: 当前用户（User 模型实例）
+        db: SQLAlchemy AsyncSession
+        save_user_message: 是否把用户消息写入 conversation（worker 侧传 False，前端提交时已保存）
+        execution_snapshot: persist_run_manifest 返回的运行清单快照（skill_runtime_snapshot 等）
+
+    Yields:
+        bytes: NDJSON 格式的 chunk（每行一个 JSON 对象），含 status 字段区分类型：
+          loading / agent_state / ask_user_question_required / human_approval_required /
+          interrupted / error / finished
+
+    下游调用：
+      - agent_manager.get_agent_by_slug —— 加载 Agent 实例
+      - agent.get_graph().astream_events_as_json —— LangGraph 流式执行
+      - save_messages_from_langgraph_state —— 从 checkpoint state 保存 AI/tool 消息
+
+    调用入口：
+      - run_worker.process_agent_run (backend/package/aap/services/run_worker.py:1495)
+      - run_worker.process_agent_run → stream_agent_chat(agent_slug=agent_slug, ...)
+    """
+    start_time = asyncio.get_event_loop().time()  # 记录开始时间（用于计算耗时 trace_info）
 
     def make_chunk(content=None, **kwargs):
+        """内部工具函数：构造 NDJSON chunk（json.dumps + \\n）。
+
+        kwargs 可以包含任意 status/error_type/stream_event 等字段，都会合并到 JSON 里。
+        thread_id 优先取 kwargs，然后 meta 里的，最后函数参数 thread_id。
+        """
         chunk_thread_id = kwargs.pop("thread_id", None) or meta.get("thread_id") or thread_id
         return (
             json.dumps(
@@ -1331,9 +1378,35 @@ async def stream_agent_resume(
     db,
     execution_snapshot: dict | None = None,
 ) -> AsyncIterator[bytes]:
-    start_time = asyncio.get_event_loop().time()
+    """LangGraph 流式恢复（interrupted → resumed 场景）。
+
+    【下游入口】由 run_worker.process_agent_run 在步骤 7 调用（run_type == "resume" 时）。
+    与 stream_agent_chat 不同——resume 不需要加载新的 agent_slug（agent 绑定在 conversation 上），
+    而是用 LangGraph Command(resume=resume_input) 恢复 checkpoint 暂停的位置继续执行。
+
+    典型场景：
+      - ask_user_question_required → 用户提交答案 → resume_input = {question_id, answer}
+      - human_approval_required → 用户审批 tool 调用 → resume_input = {decision: "approve"|"reject"}
+      - agent 主动 interrupt → resume_input = 任意值（由 agent 定义）
+
+    Args:
+        thread_id: 对话线程 ID（必填，因为 resume 必须定位到已中断的 checkpoint）
+        resume_input: 恢复输入（格式由 agent 的 interrupt 定义决定）
+        meta: run_worker 传入的执行元数据 dict
+        current_user: 当前用户（User 模型实例）
+        db: SQLAlchemy AsyncSession
+        execution_snapshot: persist_run_manifest 返回的运行清单快照
+
+    Yields:
+        bytes: NDJSON 格式的 chunk（与 stream_agent_chat 输出格式完全一致）
+
+    调用入口：
+      - run_worker.process_agent_run (backend/package/aap/services/run_worker.py:1486)
+    """
+    start_time = asyncio.get_event_loop().time()  # 记录开始时间（trace_info 计算用）
 
     def make_resume_chunk(content=None, **kwargs):
+        """内部工具函数：构造 resume 专用 NDJSON chunk。"""
         chunk_thread_id = kwargs.pop("thread_id", None) or meta.get("thread_id") or thread_id
         return (
             json.dumps(
@@ -1343,7 +1416,7 @@ async def stream_agent_resume(
             + b"\n"
         )
 
-    yield make_resume_chunk(status="init", meta=meta)
+    yield make_resume_chunk(status="init", meta=meta)  # 先 yield init 事件（前端知道 resume 开始）
 
     uid = str(current_user.uid)
     try:
