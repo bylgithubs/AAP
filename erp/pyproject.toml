@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=80", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "erp-mcp-server"
+version = "0.1.0"
+description = "简化 ERP 系统 + MCP 服务端，为 AAP MCP 对接提供数据支持"
+readme = "README.md"
+license = { text = "MIT" }
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.121",
+    "uvicorn[standard]>=0.34",
+    "sqlalchemy>=2.0",
+    "greenlet>=3.0",
+    "aiosqlite>=0.20",
+    "pydantic>=2.0",
+    "mcp<2",
+    "faker>=24.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+exclude = ["scripts*"]
