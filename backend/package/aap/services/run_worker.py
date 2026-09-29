@@ -1230,6 +1230,29 @@ async def _consume_stream_with_cancel(agen, run_ctx: RunContext):
             return  # 干净退出
 
 
+# =============================================================================
+# 链路 Step 5: process_agent_run —— ARQ Worker 执行 AgentRun 的主入口
+# -----------------------------------------------------------------------------
+# 上游: enqueue_agent_run() → ARQ Worker 收到 job → 回调本函数
+# 下游: chat_service.stream_agent_chat() 或 stream_agent_resume()
+#        → LangGraph 流式执行 → 每个 chunk 通过 append_run_stream_event 写入 Redis Stream
+#
+# 执行流程 (12 步, 见下方 docstring):
+#   Step 1-2: 加载 Run + CAS 抢占 lease (防并发重复执行)
+#   Step 3-4: 校验输入 + 固化运行清单
+#   Step 5:   启动取消监控协程 + 心跳协程
+#   Step 6:   发 metadata 事件 (告诉前端模型配置等信息)
+#   Step 7-8: 构造 LangGraph stream → 消费 stream, 逐 chunk 写 Redis Stream
+#   Step 9:   根据 LangGraph 最终状态 (finished/interrupted/error) 终态化 Run
+#   Step 10:  异常处理 (CancelledError / RuntimeCleanupPendingError / 可重试 vs 不可重试)
+#   Step 11:  finally 清理: 关闭 RunContext → runtime 回收 → dispatch 下一个排队请求
+#
+# 关键设计:
+#   - CAS lease: mark_run_running 用 Postgres UPDATE WHERE status='pending' SET status='running'
+#     只有一个 Worker 能成功 (乐观锁), 防止多个 Worker 同时执行同一个 Run
+#   - RuntimeCleanupPendingError: sandbox runtime 还在被上一个 Run 用 → 抛这个让 ARQ 延迟重试
+#   - 心跳 renew_run_lease: 每 60s 续 lease, 防止 Worker 崩溃后 lease 过期 (120s), 被别的 Worker 接手
+# =============================================================================
 async def process_agent_run(ctx, run_id: str):
     """执行队列中的 AgentRun，并只从 run 列和输入消息恢复运行参数。
 

@@ -1,19 +1,23 @@
-"""统一的 AgentRun 消息提交应用服务。
-
-Web Chat、Agent Call 和评估入口只在路由/适配层处理各自的输入输出协议，
-实际的 AgentRunRequest 入队、Conversation 绑定和提交后派发都从这里进入。
-Resume 与 Subagent 保留各自的特殊生命周期，不经过本服务。
-
---- 调用方 ---
-- backend/server/routers/agent_router.py:306 → submit_run_command()        [Web Chat 入口]
-- backend/server/routers/agent_invocation_call_router.py                    [外部 Agent 调用入口]
-- backend/server/routers/agent_invocation_channel_router.py                [渠道入口]
-- backend/server/routers/agent_invocation_eval_router.py                    [评估入口]
-
---- 下游 ---
-- agent_request_queue_service.intake_request()    创建 Request + Message 并尝试立即派发
-- agent_request_queue_service.finalize_intake()   提交事务 + 投递 ARQ
-"""
+# =============================================================================
+# 链路 Step 2: submit_run_command —— 统一的消息型 Run 提交入口
+# -----------------------------------------------------------------------------
+# 上游调用方 (任意一个):
+#   - agent_router.create_agent_run()         → Web Chat 入口
+#   - agent_invocation_call_router.create_agent_call_run()  → Agent Call API 入口
+#   - agent_invocation_channel_router.receive_channel_message()  → Channel/CLI 入口
+#   - agent_invocation_eval_router.create_agent_eval_run()  → 评估入口
+#
+# 下游调用链:
+#   intake_request()          ← 入队决策 (创建 Request + Message + 可能的 Run)
+#     └── _dispatch_ready_head()
+#          └── _dispatch_locked_head()   ← 真正派发: 创建 AgentRun ORM 记录
+#   finalize_intake()         ← 提交事务 + ARQ 投递
+#     └── finalize_dispatch() ← commit → ensure_bound_user_workdir → enqueue_agent_run
+#          └── enqueue_agent_run()  ← ARQ enqueue_job("process_agent_run", run_id)
+#
+# 该函数的职责: 做作用域校验 + request_id 幂等 + Conversation 获取/创建,
+# 然后把完整的 RunSubmissionCommand 交给队列层 (intake_request) 做入队/派发决策.
+# =============================================================================
 
 from __future__ import annotations
 

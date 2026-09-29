@@ -1,3 +1,24 @@
+# =============================================================================
+# 链路 Step 3: agent_request_queue_service —— 请求队列与派发核心
+# -----------------------------------------------------------------------------
+# 这是整个消息投递流程的**大脑**。负责：
+#   - 入队决策 (intake_request)：创建 AgentRunRequest + Message，决定请求是 queued/dispatched/rejected
+#   - 队头派发 (_dispatch_locked_head)：创建 AgentRun ORM 记录，把 queued request 变成 dispatched
+#   - 事务提交 + ARQ 投递 (finalize_intake → finalize_dispatch → enqueue_agent_run)
+#   - Run 完成后自动派发下一个 (dispatch_next_request)
+#
+# 队列模型:
+#   每个 (uid, agent_slug, conversation_thread_id) 三元组 = 一个 FIFO 队列
+#   同一时刻每个队列**只有一个** AgentRun 在执行 (PostgreSQL 唯一约束保障)
+#   queue_policy 三种:
+#     - enqueue (默认)   → 正常入队排队，队头执行完后自动派发
+#     - reject            → 有活跃 Run 立即拒绝 (不排队)
+#     - steer             → 升级为"引导请求"，当前 Run 结束后**优先**执行 (排在其他 enqueue 请求前面)
+#
+# 上游: run_submission_service.submit_run_command() 调用 intake_request + finalize_intake
+# 下游: agent_run_service.enqueue_agent_run() → ARQ Worker → run_worker.process_agent_run()
+# =============================================================================
+
 """Agent request queue service.
 
 提供请求入队、FIFO 派发、取消和恢复扫描的完整事务逻辑。
@@ -141,6 +162,26 @@ def validate_queue_policy(queue_policy: str) -> str:
     return queue_policy
 
 
+# =============================================================================
+# 链路 Step 3-1: intake_request —— 入队决策核心函数
+# -----------------------------------------------------------------------------
+# 上游: submit_run_command() 调用此函数
+# 核心职责:
+#   1. 校验 queue_policy 合法性
+#   2. request_id 幂等检查 (两次: 一次在锁定 Conversation 之前，一次在之后)
+#   3. 锁定 Conversation (SELECT FOR UPDATE) 防止并发竞态
+#   4. 查询队列状态 (队头请求 / 活跃 Run / 最新 Run)
+#   5. 冲突检查 (Run interrupted / steer 冲突等)
+#   6. 根据 queue_policy 决定最终状态: queued / dispatched / rejected
+#   7. 创建 AgentRunRequest + Message (flush, 不 commit)
+#   8. 尝试立即派发队头: _dispatch_ready_head → _dispatch_locked_head
+#      如果派发成功且是自己的请求 → status=dispatched
+#      如果派发失败 (有活跃 Run) → status=queued (排队等待)
+#
+# 事务说明: 本函数只 flush 不 commit, commit 由调用方 finalize_intake 负责.
+#          这样可以让 finalize_intake 在 dispatched 场景下,
+#          保证 Run 记录先持久化再投递 ARQ (避免 Worker 先启动却查不到 Run)
+# =============================================================================
 async def intake_request(
     *,
     db: AsyncSession,
@@ -162,16 +203,28 @@ async def intake_request(
 ) -> IntakeResult:
     """创建 request + Message，尝试立即派发。
 
-    作用：整个请求队列系统的核心入队决策函数。它不 commit 事务（由调用方 finalize_intake 负责）。
+    这是整个 AAP 消息投递流程的**队列大脑**——所有普通 Chat 请求都必须经过本函数的
+    入队决策。它只做 flush 不 commit，事务提交由调用方 finalize_intake() 负责，
+    这样可以保证 dispatched 场景下 Run 先持久化到 PostgreSQL 再投递 ARQ Worker。
 
-    决策逻辑（按顺序）：
-    1. 校验 queue_policy 合法性
-    2. 幂等检查 → 相同 request_id 已存在直接返回既有结果
-    3. 锁定 Conversation 后再次幂等检查（竞态窗口）
-    4. 查询队列头、活跃 Run、最新 Run 状态
-    5. 根据 queue_policy 决定：reject / steer 冲突检查 / 正常入队
-    6. 创建 AgentRunRequest + Message（flush）
-    7. 尝试立即派发队头 → 成功则创建 AgentRun
+    三队列策略对比:
+        ┌──────────────┬─────────────────────────────┬──────────────────────────────┐
+        │ queue_policy │ 有活跃 Run 时的行为          │ 有排队请求时的行为             │
+        ├──────────────┼─────────────────────────────┼──────────────────────────────┤
+        │ enqueue      │ 排队等待 (FIFO)              │ 排队等待 (FIFO)               │
+        │ reject       │ 立即返回 rejected            │ 立即返回 rejected              │
+        │ steer        │ 等当前 Run 结束后**优先**执行 │ 插队到队头 (steer 请求排最前)  │
+        └──────────────┴─────────────────────────────┴──────────────────────────────┘
+
+    幂等三层保障 (三次检查 + 嵌套事务):
+        第一次检查 (Step 3): 不加锁 → 快速路径, 命中直接返回, 没命中走下面
+        第二次检查 (Step 5): 加 Conversation 锁后 → 覆盖 Step 3 与 Step 4 之间的竞态窗口
+        IntegrityError 恢复 (Step 10 except): 嵌套事务回滚 savepoint, 第三次查幂等
+
+    事务安全说明:
+        本函数全程用 db.begin_nested() 嵌套事务包裹写入 (Step 10), 即使 IntegrityError
+        也不会污染外层事务, 可以安全地再查幂等或重新抛出异常。
+        真正的 db.commit() 由 finalize_intake() → finalize_dispatch() 执行。
 
     参数：
         db:                   SQLAlchemy 异步会话（由调用方管理事务）。
@@ -198,21 +251,32 @@ async def intake_request(
     调用方：run_submission_service.submit_run_command():156
     下游：_dispatch_ready_head → _dispatch_locked_head
     """
-    # --- Step 1: 校验策略合法性 ---
-    policy = validate_queue_policy(queue_policy)                      # 校验队列策略
-    if policy == "steer" and source not in {"chat", "channel"}:       # steer 仅支持 Chat/Channel 入口
+    # =========================================================================
+    # Step 1: 校验入口合法性 + 基础初始化
+    # -------------------------------------------------------------------------
+    # queue_policy 三种合法值: enqueue / reject / steer
+    # steer 策略只允许主会话 (chat / channel) 使用, subagent / api 不能引导主 Run
+    # =========================================================================
+    policy = validate_queue_policy(queue_policy)                       # 白名单校验: 非法值直接抛 422
+    if policy == "steer" and source not in {"chat", "channel"}:        # steer 策略入口限制
         raise HTTPException(status_code=422, detail="queue_policy 'steer' 仅支持主会话 Chat/Channel")
-    meta = meta or {}                                                 # 确保 meta 非空
-    uid_str = str(uid)                                                # 统一转字符串
-    repo = AgentRunRequestRepository(db)                               # 初始化 Request 仓储
+    meta = meta or {}                                                  # 兜底空 dict, 防止后续 .get() 报错
+    uid_str = str(uid)                                                 # 统一转字符串 (兼容 UUID/int/str 传入)
+    repo = AgentRunRequestRepository(db)                                # 初始化 Request 仓储 (本函数最常用的 DAO)
 
-    # --- Step 2: 定义幂等检查闭包 ---
+    # =========================================================================
+    # Step 2: 定义幂等检查闭包 existing_intake_result()
+    # -------------------------------------------------------------------------
+    # 设计成闭包的好处: 捕获了 request_id / uid_str / agent_slug 等上下文参数,
+    # 可以在 Step 3 (锁前)、Step 5 (锁后)、Step 10 (IntegrityError 后) 三处复用。
+    # 这是"三次幂等检查"防并发竞态的核心抽象。
+    # =========================================================================
     async def existing_intake_result() -> IntakeResult | None:
-        """幂等：相同 request_id 已存在时返回既有 request/run 视图，不存在返回 None。"""
-        existing = await repo.get_by_request_id(request_id)           # 按 request_id 查询
-        if not existing:                                              # 不存在 → 返回 None
+        """幂等查询: 相同 request_id 已存在时返回既有 IntakeResult, 不存在返回 None。"""
+        existing = await repo.get_by_request_id(request_id)            # request_id 有唯一索引, 查询很快
+        if not existing:                                               # 不存在 → 返回 None 让主流程继续
             return None
-        # 存在 → 做作用域校验并构建既有 IntakeResult
+        # 已存在 → 做作用域校验 (防止 request_id 被恶意复用) 并构建既有 IntakeResult
         return await _build_existing_intake_result(
             repo=repo,
             request=existing,
@@ -225,56 +289,98 @@ async def intake_request(
             queue_policy=policy,
         )
 
-    # --- Step 3: 第一次幂等检查（锁定 Conversation 之前） ---
+    # =========================================================================
+    # Step 3: 第一次幂等检查 —— 快速路径 (不加锁)
+    # -------------------------------------------------------------------------
+    # 大部分请求是正常的非重试请求, request_id 不存在 → 这一步返回 None, 继续往下走。
+    # 但前端重试时, request_id 相同 → 命中 → 直接返回第一次的 IntakeResult,
+    # 不再创建新 Request/Message, 实现了幂等。
+    # 为什么不在这一步加锁? 因为加锁代价高 (排队等锁), 大部分请求不需要, 先查一次再说。
+    # =========================================================================
     if result := await existing_intake_result():
         return result
 
-    # --- Step 4: 锁定 Conversation（SELECT FOR UPDATE） ---
-    # 锁定后其他并发请求对同一 Conversation 的操作会等待，避免竞态
+    # =========================================================================
+    # Step 4: 锁定 Conversation —— SELECT FOR UPDATE
+    # -------------------------------------------------------------------------
+    # 这是整个并发控制的核心。同一 (uid, agent_slug, thread_id) 三元组 = 同一个 Conversation
+    # 并发请求对同一 Conversation 的操作必须串行化:
+    #   - 请求 A 先到 → 拿到行锁 → 执行完整的 intake 流程 → 释放锁
+    #   - 请求 B 同时到 → 等待 A 释放锁 → 拿到锁 → 此时 Step 5 的二次幂等检查会发现
+    #     A 已经创建了相同 request_id 的 Request → 直接返回 A 的结果
+    # 锁的范围: 只锁 Conversation 这一行, 不锁整个表, 不同 thread_id 的请求互不影响。
+    # =========================================================================
     conversation = await _get_thread_conversation(
         db=db,
         uid=uid_str,
         agent_slug=agent_slug,
         thread_id=thread_id,
-        lock=True,                                                    # ← 关键：加行锁
+        lock=True,                                                     # ← 关键: 加 SELECT FOR UPDATE 行锁
     )
 
-    # --- Step 5: 第二次幂等检查（锁定后，覆盖竞态窗口） ---
+    # =========================================================================
+    # Step 5: 第二次幂等检查 —— 锁后检查 (覆盖竞态窗口)
+    # -------------------------------------------------------------------------
+    # 竞态窗口 = Step 3 查幂等 与 Step 4 拿到锁 之间的时间差。
+    # 假设 A/B 同时到达: 两者在 Step 3 都查不到 request_id → 都往下走 →
+    # A 先拿到锁 → 执行 Step 6-10 创建 Request → 释放锁 →
+    # B 拿到锁 → Step 5 再查一次 → 发现 A 已经创建了 → 直接返回 A 的结果。
+    # 如果没有这个二次检查, A 和 B 都会创建 Request → request_id 唯一约束冲突 → IntegrityError。
+    # =========================================================================
     if result := await existing_intake_result():
         return result
 
-    # --- Step 6: 查询队列状态 ---
-    # 获取当前队列中所有 queued 的请求
-    existing_requests = await repo.list_queued(
+    # =========================================================================
+    # Step 6: 查询当前队列状态 —— 3 条查询勾勒队列全貌
+    # -------------------------------------------------------------------------
+    # 这三条查询是后续所有决策的输入:
+    #   existing_head:   队头 queued 请求 (FIFO 第一个) —— 判断是否有排队中请求
+    #   active_run:       活跃 Run (pending/running/interrupted) —— 判断是否有 Run 在执行
+    #   latest_run:       最新 chat/resume Run (任意状态) —— 判断线程是否被 interrupt 暂停
+    # 注意: Conversation 锁已经持有, 这些查询不会看到其他事务的中间状态。
+    # =========================================================================
+    existing_requests = await repo.list_queued(                        # 查所有 queued 状态的 Request
         uid=uid_str,
         agent_slug=agent_slug,
         conversation_thread_id=thread_id,
     )
-    existing_head = existing_requests[0] if existing_requests else None  # 队头请求
+    existing_head = existing_requests[0] if existing_requests else None  # FIFO 队头 (第一个) 或 None
 
-    # 获取当前活跃 Run（status ∈ {pending, running, interrupted}）
-    active_run = await AgentRunRepository(db).get_active_run_by_thread_for_user(
+    active_run = await AgentRunRepository(db).get_active_run_by_thread_for_user(  # 查活跃 Run
         agent_slug=agent_slug,
         conversation_thread_id=thread_id,
         uid=uid_str,
     )
+    # active_run.status ∈ {"pending", "running", "interrupted"}
+    # pending = 刚创建还没被 Worker 取走
+    # running = Worker 正在执行
+    # interrupted = LangGraph interrupt (等人类审批/回答)
 
-    # 获取最新的 chat/resume 类型 Run（任意状态）
-    latest_run = await AgentRunRepository(db).get_latest_chat_or_resume_run(
+    latest_run = await AgentRunRepository(db).get_latest_chat_or_resume_run(  # 查最新 chat/resume Run
         uid=uid_str,
         agent_slug=agent_slug,
         conversation_thread_id=thread_id,
     )
+    # latest_run 可能是 terminal 状态 (finished/error/cancelled) —— 用来判断线程是否已完成
 
-    # --- Step 7: 冲突检查 ---
-    if latest_run is not None and latest_run.status == "interrupted":  # 线程在 interrupt 等待用户决策
+    # =========================================================================
+    # Step 7: 冲突检查 —— 3 种不允许入队的情况
+    # -------------------------------------------------------------------------
+    # 任何一个冲突条件命中 → 立即抛 HTTPException 返回给前端
+    # =========================================================================
+    if latest_run is not None and latest_run.status == "interrupted":  # 冲突 1: 线程在 interrupt 等待
+        # LangGraph interrupt (如: 工具需要审批 / Agent 暂停等待用户回答)
+        # 此时必须用户点"继续"→ 走 resume 路径, 不能发新消息入队
         raise _queue_conflict("run_interrupted", "线程正在等待用户回答或审批")
 
-    # steer 策略的额外检查
+    # 冲突 2: steer 策略, 但当前 Run 不支持引导
+    # steer 的本质是: 等当前 Run 结束后让新请求优先执行
+    # 但有些 Run (比如正在处理非消息型任务) 是不可引导的 → 拒绝 steer
     if policy == "steer" and active_run is not None and not await _is_steerable_message_run(db=db, run=active_run):
         raise _queue_conflict("run_not_steerable", "当前运行不支持引导")
 
-    # 同一线程不能同时有多个 steer 请求
+    # 冲突 3: 同一线程已经有一个 pending steer 请求
+    # 多个 steer 请求排队没有意义 (steer 本身就是"插队"语义), 只允许一个 pending steer
     if policy == "steer" and await repo.get_pending_steer(
         uid=uid_str,
         agent_slug=agent_slug,
@@ -282,62 +388,99 @@ async def intake_request(
     ):
         raise _queue_conflict("steer_already_pending", "线程已有等待执行的引导请求")
 
-    # --- Step 8: 根据队列策略决定是否拒绝 ---
-    # reject 策略：有活跃 Run 或排队头 → 立即拒绝（除非能成为队头立即派发）
+    # =========================================================================
+    # Step 8: 根据 queue_policy 决定请求的初始状态
+    # -------------------------------------------------------------------------
+    # 核心分支: reject_without_immediate_dispatch
+    #   True  → 直接拒绝路径 (Step 12), 不创建 Run, 不入队
+    #   False → 正常入队 + 尝试派发 (Step 9-11)
+    #
+    # 为什么 reject 策略要"先试派发再拒绝"?
+    #   reject_without_immediate_dispatch = True 只表示"有活跃 Run 或队头存在"
+    #   但如果没有活跃 Run 且队头就是自己 (理论上不会), reject 也应该正常派发
+    #   实际逻辑是: reject 策略下, 只有"有活跃 Run 或已有队头"才立即拒绝
+    # =========================================================================
     reject_without_immediate_dispatch = policy == "reject" and (active_run is not None or existing_head is not None)
+    #                                       ↑ reject 策略 AND  (有活跃 Run    OR    有已排队头)
+    #                                       → 两个条件同时满足才走直接拒绝
 
-    if reject_without_immediate_dispatch:
-        request_status = REQUEST_STATUS_REJECTED                       # 状态标记为 rejected
-        delivery_status = DELIVERY_STATUS_REJECTED                     # 消息投递状态也 rejected
-        input_payload = {}                                             # rejected 请求不存储模型配置
-    else:
-        request_status = REQUEST_STATUS_QUEUED                         # 正常入队
-        delivery_status = DELIVERY_STATUS_QUEUED                       # 消息投递状态 queued
-        # 解析本次 Run 的模型配置：Conversation 级 → 入口级 → Agent 默认
+    if reject_without_immediate_dispatch:                              # 直接拒绝路径
+        request_status = REQUEST_STATUS_REJECTED                       # Request ORM status = "rejected"
+        delivery_status = DELIVERY_STATUS_REJECTED                     # Message ORM delivery_status = "rejected"
+        input_payload = {}                                             # rejected 不存模型配置 (空 dict)
+        # 此时不会 resolve_agent_run_config → 不查模型配置, 减少一次 DB 查询
+    else:                                                              # 正常入队/可能立即派发
+        request_status = REQUEST_STATUS_QUEUED                         # 初始状态 = "queued"
+        delivery_status = DELIVERY_STATUS_QUEUED                       # Message delivery_status = "queued"
+        # --- 解析模型配置: 三级 fallback 链 ---
+        # 优先级: 前端传入 model_spec > Conversation 级持久化 model_spec > Agent 默认值
+        # Conversation 级 model_spec 会在 Step 11 成功派发后 set_model_spec 持久化
         conversation_model_spec = (conversation.extra_metadata or {}).get("model_spec")
-        requested_model_spec = (
+        requested_model_spec = (                                       # 选择入口级 or Conversation 级
             model_spec if isinstance(model_spec, str) and model_spec.strip() else conversation_model_spec
         )
         resolved_model_spec, resolved_tool_approval_mode = await resolve_agent_run_config(
             requested_model_spec, tool_approval_mode, agent_item, agent_backend, db
         )
-        input_payload = {                                              # 存储到 Request.input_payload
+        input_payload = {                                               # 固化到 Request ORM (Worker 启动时读取)
             "model_spec": resolved_model_spec,
             "tool_approval_mode": resolved_tool_approval_mode,
         }
 
-    # --- Step 9: 构建消息 metadata ---
+    # =========================================================================
+    # Step 9: 构建消息 metadata —— 附加来源信息到输入消息
+    # -------------------------------------------------------------------------
+    # 把 request_id / source / attachment_file_ids 等嵌入 AgentRunInputMessage.metadata
+    # 这些 metadata 会持久化到 message 表, 便于事后审计和追踪
+    # =========================================================================
     run_input_message = input_message.with_metadata(
         _build_message_metadata(request_id=request_id, source=source, input_message=input_message, meta=meta)
     )
 
-    # --- Step 10: 创建持久化记录（嵌套事务包裹，IntegrityError 时可安全重试） ---
+    # =========================================================================
+    # Step 10: 持久化 AgentRunRequest + Message —— 嵌套事务防并发竞态
+    # -------------------------------------------------------------------------
+    # 关键设计: async with db.begin_nested() —— 保存点 (savepoint)
+    #   如果 IntegrityError 发生 (唯一约束冲突), 只会回滚到这个 savepoint,
+    #   外层事务 (以及 Step 4 获取的 Conversation 锁) 不受影响, 可以安全地
+    #   在 Step 10 之后再查一次幂等 (existing_intake_result).
+    #   如果不用嵌套事务, IntegrityError 会导致整个事务被标记为 aborted,
+    #   后续所有 SQL 都会失败, 连回滚重查都做不到.
+    # =========================================================================
     try:
-        async with db.begin_nested():
-            # 处理附件绑定（仅 queued/dispatched 时）
+        async with db.begin_nested():                                   # 开启 savepoint, IntegrityError 可安全恢复
+
+            # --- 10a: 附件绑定 (仅 queued/dispatched 时) ---
+            # rejected 请求不绑定附件 —— 附件是用户上传的文件, rejected 了没必要浪费
             attachment_file_ids = _normalize_attachment_file_ids(meta.get("attachment_file_ids"))
             if not reject_without_immediate_dispatch and attachment_file_ids:
+                # bind_attachments_to_request 内部会: 检查附件存在 → 检查未被使用 → 绑定到 Request
                 bound_attachments = await ConversationRepository(db).bind_attachments_to_request(
-                    conversation.id,                                  #   Conversation 主键
-                    request_id,                                        #   目标 Request ID
-                    attachment_file_ids,                               #   规范化后的附件 ID 列表
+                    conversation.id,                                    # Conversation 主键
+                    request_id,                                          # 目标 Request ID
+                    attachment_file_ids,                                 # 规范化后的附件 ID 列表
                 )
-                bound_ids = {str(item.get("file_id")) for item in bound_attachments}  # 已绑定的附件 ID 集合
-                missing_ids = [file_id for file_id in attachment_file_ids if file_id not in bound_ids]  # 未绑定的
-                if missing_ids:                                        # 有未绑定 → 422
+                bound_ids = {str(item.get("file_id")) for item in bound_attachments}  # 已成功绑定的附件 ID set
+                missing_ids = [file_id for file_id in attachment_file_ids if file_id not in bound_ids]  # 差集
+                if missing_ids:                                          # 有未绑定附件 → 422, 提示哪些附件有问题
                     raise HTTPException(
                         status_code=422,
                         detail=f"附件不存在、已被使用或已被删除: {', '.join(missing_ids)}",
                     )
-            # 创建 Message（用户输入消息持久化）
+
+            # --- 10b: 创建 Message ORM —— 用户输入正文持久化 ---
+            # delivery_status 字段追踪消息投递状态: queued → dispatched → consumed → ...
             persisted_message = await create_agent_run_input_message(
                 db=db,
                 conversation_id=conversation.id,
                 request_id=request_id,
                 input_message=run_input_message,
-                delivery_status=delivery_status,
+                delivery_status=delivery_status,                         # queued 或 rejected
             )
-            # 创建 AgentRunRequest（队列项记录）
+
+            # --- 10c: 创建 AgentRunRequest ORM —— 队列项核心记录 ---
+            # status = queued 表示这个 Request 在 FIFO 队列中排队
+            # 等队头的 Run 完成后, dispatch_next_request() 会把它变成 dispatched
             persisted_request = await repo.create(
                 request_id=request_id,
                 uid=uid_str,
@@ -348,22 +491,34 @@ async def intake_request(
                 external_id=external_id,
                 origin_metadata=origin_metadata,
                 queue_policy=policy,
-                input_message_id=persisted_message.id,
-                input_payload=input_payload,
-                status=request_status,
+                input_message_id=persisted_message.id,                   # 关联 Step 10b 创建的 Message
+                input_payload=input_payload,                             # 模型配置快照 (Worker 读取)
+                status=request_status,                                   # queued 或 rejected
             )
-    except IntegrityError:                                            # 唯一约束冲突（并发竞态）
-        if result := await existing_intake_result():                  # 再查一次幂等
-            return result
-        raise                                                          # 不是已知冲突 → 重新抛出
+    except IntegrityError:                                               # 唯一约束冲突 (request_id 被并发重复写入)
+        # 竞态来源: Step 5 与 Step 10 之间, 有另一个并发事务也创建了相同 request_id
+        # 嵌套事务 savepoint 已自动回滚, 外层事务完好 → 可以安全地再查一次幂等
+        if result := await existing_intake_result():                     # 第三次幂等检查 (IntegrityError 恢复路径)
+            return result                                                # 命中 → 返回对方创建的结果
+        raise                                                            # 不是已知冲突 (比如 Conversation id 被改了) → 重新抛出
 
-    # --- Step 11: 尝试立即派发队头 ---
+    # =========================================================================
+    # Step 11: 尝试立即派发队头 —— _dispatch_ready_head
+    # -------------------------------------------------------------------------
+    # 进入条件: 不是"直接拒绝"路径 (reject_without_immediate_dispatch=False)
+    # 这是把"刚入队"或"之前排队中"的请求变成 AgentRun 的关键一步.
+    # _dispatch_ready_head → _dispatch_locked_head 是真正创建 AgentRun ORM 的地方.
+    #
+    # expected_request_id 参数:
+    #   reject 策略: 传入自己的 request_id → 只允许派发自己 (防止把 reject 请求后面的 queued 请求派发了)
+    #   其他策略: 传 None → 允许派发队头 (不一定是自己, 可能是之前排队的 steer 请求)
+    # =========================================================================
     if not reject_without_immediate_dispatch:
-        # 持久化 Conversation 级模型 spec（steer 会在派发成功后设置）
+        # 先把 Conversation 级 model_spec 持久化 (下次请求来可以复用)
+        # steer 策略例外: 要等派发成功后再 set (因为 steer 要插队, 派发的可能是别人)
         if policy != "reject":
             await ConversationRepository(db).set_model_spec(conversation, resolved_model_spec)
 
-        # 尝试派发队列 ready 状态的队头
         dispatched = await _dispatch_ready_head(
             db=db,
             uid=uid_str,
@@ -371,29 +526,34 @@ async def intake_request(
             thread_id=thread_id,
             conversation_id=conversation.id,
             workdir_path=await resolve_conversation_workdir_path(conversation=conversation, uid=uid_str, db=db),
-            expected_request_id=request_id if policy == "reject" else None,  # reject 时只派发自己
+            expected_request_id=request_id if policy == "reject" else None,
         )
 
-        # 派发成功且是自己
+        # ---- 分支 A: 派发成功, 且派发的是自己 ----
         if dispatched and dispatched.request_id == request_id:
-            if policy == "reject":                                     # reject 策略派发成功 → 也设置 model_spec
+            # reject 策略派发成功 → 也需要把 model_spec 持久化 (上面跳过了)
+            if policy == "reject":
                 await ConversationRepository(db).set_model_spec(conversation, resolved_model_spec)
-            return IntakeResult(
+            return IntakeResult(                                        # dispatched 终态: 请求立即执行, 返回 run_id
                 request_id=request_id,
                 status=REQUEST_STATUS_DISPATCHED,
                 queue_policy=policy,
                 message_id=persisted_message.id,
                 thread_id=thread_id,
-                run_id=dispatched.run_id,                              # 返回 AgentRun ID
+                run_id=dispatched.run_id,                               # ← 关键: 返回新建的 AgentRun ID, 前端可以用它订阅 SSE
             )
 
-        # reject 策略：派发失败 → 标记为 rejected
+        # ---- 分支 B: reject 策略, 但派发失败 (说明有活跃 Run 或队头阻塞) ----
+        # Step 11 进来时 reject_without_immediate_dispatch=False, 说明进入 Step 8 时
+        # 判定"可以尝试派发" (没有活跃 Run + 没有队头). 但派发还是失败了 → 说明
+        # 在 Step 8 和 Step 11 之间有并发变化 (另一个事务在锁释放瞬间创建了 Run/Request)
+        # 此时把 persisted_request 改成 rejected, 不再排队
         if policy == "reject":
-            persisted_request.status = REQUEST_STATUS_REJECTED         # 更新状态
-            persisted_request.input_payload = {}                       # 清空 payload（rejected 不需要）
-            persisted_request.updated_at = utc_now_naive()             # 更新时间戳
-            persisted_message.delivery_status = DELIVERY_STATUS_REJECTED  # 消息也标记 rejected
-            await db.flush()
+            persisted_request.status = REQUEST_STATUS_REJECTED           # 改 Request.status
+            persisted_request.input_payload = {}                         # 清空 (rejected 不需要模型配置)
+            persisted_request.updated_at = utc_now_naive()               # 更新 updated_at 时间戳
+            persisted_message.delivery_status = DELIVERY_STATUS_REJECTED  # 同步改 Message.delivery_status
+            await db.flush()                                             # flush 到 DB (还没 commit, 外层 finalize_intake 会 commit)
             return IntakeResult(
                 request_id=request_id,
                 status=REQUEST_STATUS_REJECTED,
@@ -402,7 +562,13 @@ async def intake_request(
                 thread_id=thread_id,
             )
 
-    # --- Step 12: reject 直接拒绝路径 ---
+    # =========================================================================
+    # Step 12: reject 直接拒绝路径 —— Step 8 已判定 "有活跃 Run 或队头阻塞"
+    # -------------------------------------------------------------------------
+    # 此时 persisted_request.status / persisted_message.delivery_status
+    # 在 Step 8 已经设为 REJECTED, Step 10 已经 flush 了.
+    # 这里直接返回 rejected 状态即可.
+    # =========================================================================
     if reject_without_immediate_dispatch:
         return IntakeResult(
             request_id=request_id,
@@ -412,15 +578,44 @@ async def intake_request(
             thread_id=thread_id,
         )
 
-    # --- Step 13: 正常排队路径（派发失败，等待后续 dispatch） ---
+    # =========================================================================
+    # Step 13: 正常排队路径 —— 派发失败, 请求在 FIFO 队列中等待
+    # -------------------------------------------------------------------------
+    # 触发条件 (同时满足):
+    #   1. 不是 reject_without_immediate_dispatch  (没有活跃 Run + 没有队头阻塞)
+    #   2. Step 11 _dispatch_ready_head 返回 None   (但还是没派发成功...)
+    #   3. dispatched.request_id != request_id       (派发的是别人, 不是自己)
+    #
+    # 典型场景: FIFO 队列中已有 queued 请求, 新请求排到队尾 → Step 11 会派发队头
+    # (可能是 steer 请求插队到前面了) → 新请求自己还在 queued → 走到这里返回 queued.
+    #
+    # queue_position: 查 FIFO 队内位置 (从 1 开始), 告诉前端排第几个.
+    # 注意: 此时还是"锁内", queue_position 准确 (没有并发修改队列).
+    # =========================================================================
     return IntakeResult(
         request_id=request_id,
         status=REQUEST_STATUS_QUEUED,
         queue_policy=policy,
         message_id=persisted_message.id,
         thread_id=thread_id,
-        queue_position=await repo.get_queue_position(request_id),       # 查询 FIFO 队内位置
+        queue_position=await repo.get_queue_position(request_id),           # FIFO 队内位置 (1=队头, 2=第二...)
     )
+
+    # =========================================================================
+    # ⚠️ 事务还没 commit!
+    # -------------------------------------------------------------------------
+    # intake_request 全程只 flush, 不 commit.
+    # 调用链:
+    #   intake_request → 返回 IntakeResult (flush 已执行)
+    #   finalize_intake → finalize_dispatch → db.commit() + enqueue_agent_run()
+    #
+    # 为什么不在这里 commit?
+    #   如果 dispatched 场景下, commit 和 enqueue_agent_run 之间崩了:
+    #   - Run 已持久化到 PostgreSQL
+    #   - ARQ Worker 还没收到 job → Run 永远停在 pending
+    #   - 但因为用了 request_id 幂等, 前端重试会命中已有 Run → 补一次 enqueue
+    #   - finalize_dispatch 的"先 commit 后 enqueue"顺序保证了 Worker 启动后一定能查到 Run
+    # ========================================================================
 
 
 async def steer_queued_request(

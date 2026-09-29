@@ -424,32 +424,77 @@ async def get_agent_run_progress(run_id: str, *, message_limit: int = RUN_PROGRE
     return {"last_seq": last_seq, "messages": list(reversed(messages))}
 
 
+# =============================================================================
+# 链路 Step 1-B: create_agent_run_view —— 直接创建 Run (跳过队列层)
+# -----------------------------------------------------------------------------
+# 与 run_submission_service.submit_run_command() 的关系:
+#   submit_run_command → intake_request → finalize_intake (走完整队列决策)
+#   create_agent_run_view → 直接创建 Run → commit → enqueue_agent_run (跳过队列)
+#
+# 调用场景 (3 个上游):
+#   1. agent_router.create_agent_run() resume 路径 → LangGraph checkpoint 恢复
+#   2. subagent_run_service.SubagentRunService.start() → 子代理 Run (subagent 不能排队)
+#   3. agent_run_router.create_agent_run_direct() → 管理后台直接创建
+#
+# 为什么跳过队列?
+#   - resume: 用户正在等答案, 不能让恢复请求再排队
+#   - subagent: 主 Run 已经在执行, 子代理必须在同一 LangGraph 线程内启动
+#   - 直接创建: 管理需求, 跳过队列策略
+#
+# 执行流程 (8 步, 见下方 inline 注释):
+#   Step 1:  参数校验 (input_message/resume 二选一)
+#   Step 2:  解析 run_type + request_id (幂等键)
+#   Step 3:  prepare_agent_run_creation_scope (加载 Agent + 锁定 Conversation + 幂等检查)
+#   Step 4:  幂等命中 → 直接返回 (不重复创建)
+#   Step 5:  解析模型配置 (resume 从父 Run 继承, chat 从 Agent 配置解析)
+#   Step 6:  构造 + 持久化 AgentRunInputMessage (输入正文存入 message 表)
+#   Step 7:  persist_agent_run_record 创建 AgentRun ORM 记录
+#   Step 8:  _commit_and_enqueue → db.commit() + enqueue_agent_run() 投递 ARQ
+# =============================================================================
 async def create_agent_run_view(
     *,
-    input_message: AgentRunInputMessage | None,
-    agent_slug: str,
-    thread_id: str,
-    meta: dict,
-    current_uid: str,
-    db: AsyncSession,
-    model_spec: str | None = None,
-    tool_approval_mode: str | None = None,
-    resume: object | None = None,
-    created_by_run_id: str | None = None,
-    source: str | None = None,
-    channel: str | None = None,
-    external_id: str | None = None,
-    origin_metadata: dict[str, Any] | None = None,
+    # --- 核心必填参数 ---
+    input_message: AgentRunInputMessage | None,        # 用户输入消息 (chat 场景必填, resume 可选)
+    agent_slug: str,                                    # 目标 Agent 的 URL 友好 slug
+    thread_id: str,                                     # 目标对话线程 ID
+    meta: dict,                                         # 附加元数据 (request_id / attachment_file_ids 等)
+    current_uid: str,                                   # 当前用户 UID (权限校验)
+    db: AsyncSession,                                   # SQLAlchemy 异步会话
+    # --- 可选覆盖参数 ---
+    model_spec: str | None = None,                      # 可选模型覆盖 (如 "openai/gpt-4o")
+    tool_approval_mode: str | None = None,              # 可选工具审批模式覆盖 (如 "manual")
+    # --- resume 专用 ---
+    resume: object | None = None,                       # LangGraph checkpoint 数据 (仅 resume 场景有值)
+    created_by_run_id: str | None = None,               # 父 Run ID (resume/subagent 场景)
+    # --- 来源标记 ---
+    source: str | None = None,                          # 来源 (chat / channel / api / subagent 等)
+    channel: str | None = None,                         # 渠道 (web / cli / slack / feishu 等)
+    external_id: str | None = None,                     # 外部系统 ID (渠道对接时用)
+    origin_metadata: dict[str, Any] | None = None,      # 来源元数据 (渠道 payload 等)
 ) -> dict:
-    """创建 chat/resume run 的 HTTP 入口，输入正文由 Message 承载，run 只登记运行元数据。"""
-    meta = meta or {}
-    if input_message is None and resume is None:
-        raise HTTPException(status_code=422, detail="input_message 或 resume 不能为空")
-    if resume is not None:
-        _validate_resume_input(resume)
+    """创建 chat/resume run 的 HTTP 入口，输入正文由 Message 承载，run 只登记运行元数据。
 
-    run_type = "resume" if resume is not None else "chat"
-    run_created_by_id = created_by_run_id if run_type == "resume" else None
+    本函数跳过 run_submission_service 的队列决策层，直接创建 AgentRun 并投递 ARQ Worker。
+    适用于 resume 恢复、subagent 子代理、管理后台直接创建等不需要排队的场景。
+
+    返回: _build_run_response(run) —— 包含 run_id、status、stream_url 等客户端需要的字段
+    """
+
+    # =========================================================================
+    # Step 1: 参数校验
+    # =========================================================================
+    meta = meta or {}                                                    # 兜底空 dict
+    if input_message is None and resume is None:                         # 二选一必填: 普通对话要 input_message, 恢复要 resume
+        raise HTTPException(status_code=422, detail="input_message 或 resume 不能为空")
+    if resume is not None:                                               # resume 有值 → 校验 checkpoint 结构合法性
+        _validate_resume_input(resume)                                   # 检查 interrupt_type / checkpoint_id / resume_input 等字段
+
+    # =========================================================================
+    # Step 2: 解析 run_type + request_id (幂等键)
+    # =========================================================================
+    run_type = "resume" if resume is not None else "chat"                # 二选一: resume=从 LangGraph checkpoint 恢复, chat=新对话
+    run_created_by_id = created_by_run_id if run_type == "resume" else None  # 只有 resume 场景才记录父 Run ID
+    # _resolve_agent_run_request_id 优先级: meta.request_id > resume.request_id > 自动生成 UUID4
     request_id = _resolve_agent_run_request_id(
         meta=meta,
         run_type=run_type,
@@ -457,6 +502,17 @@ async def create_agent_run_view(
         created_by_run_id=run_created_by_id,
     )
 
+    # =========================================================================
+    # Step 3: prepare_agent_run_creation_scope —— 一次性完成所有前置校验
+    # -------------------------------------------------------------------------
+    # 内部做:
+    #   1. 加载 Agent (agent_slug → Agent ORM + agent_backend 实例)
+    #   2. 锁定 Conversation (SELECT FOR UPDATE, 防并发)
+    #   3. request_id 幂等检查 (同一个 request_id 已存在 Run → existing_run 字段有值)
+    #   4. active run 冲突检查 (同一线程已有 running Run)
+    #   5. subagent 场景: 加载 parent_run
+    # 返回 AgentRunCreationScope dataclass
+    # =========================================================================
     scope = await prepare_agent_run_creation_scope(
         agent_slug=agent_slug,
         conversation_thread_id=thread_id,
@@ -467,24 +523,44 @@ async def create_agent_run_view(
         agent_kind="main",
         created_by_run_id=run_created_by_id,
     )
-    if scope.existing_run:
-        if scope.existing_run.status == "pending":
-            await _commit_and_enqueue(db, scope.existing_run.id)
-        return _build_run_response(scope.existing_run)
 
-    if run_type == "resume":
-        resolved_model_spec = scope.parent_run.input_payload["model_spec"]
-        # 旧版本固化的 input_payload 没有 tool_approval_mode，回退默认值以兼容历史 interrupted run。
+    # =========================================================================
+    # Step 4: 幂等命中 —— 已存在相同 request_id 的 Run
+    # -------------------------------------------------------------------------
+    # 场景: 前端重试 / 网络超时后重发, request_id 相同 → 直接返回第一次的 Run
+    # 如果那个 Run 还在 pending 状态 (可能上次 enqueue 没成功), 补一次 commit + enqueue
+    # =========================================================================
+    if scope.existing_run:                                                # 幂等命中: 已有相同 request_id 的 Run
+        if scope.existing_run.status == "pending":                       # Run 还在 pending → 补一次 enqueue (防止上次丢了)
+            await _commit_and_enqueue(db, scope.existing_run.id)         #   commit 当前会话 + 投递 ARQ
+        return _build_run_response(scope.existing_run)                   #   直接返回已有 Run, 不重复创建
+
+    # =========================================================================
+    # Step 5: 解析模型配置 (model_spec + tool_approval_mode)
+    # -------------------------------------------------------------------------
+    # chat 场景: 前端可能传了 model_spec/tool_approval_mode 覆盖 → resolve_agent_run_config 合并 Agent 默认值
+    # resume 场景: 模型配置必须与父 Run 一致 (LangGraph checkpoint 是用旧模型执行的)
+    # =========================================================================
+    if run_type == "resume":                                             # resume → 继承父 Run 的模型配置 (保证与 checkpoint 一致)
+        resolved_model_spec = scope.parent_run.input_payload["model_spec"]  # 从父 Run 的 input_payload 直接取
+        # 旧版本的 input_payload 没有 tool_approval_mode 字段 → 兜底默认值, 兼容历史 interrupted run
         resolved_tool_approval_mode = scope.parent_run.input_payload.get(
             "tool_approval_mode", DEFAULT_TOOL_APPROVAL_MODE
         )
-    else:
+    else:                                                                # chat → 正常解析 (前端覆盖 + Agent 默认 + 后端兜底)
         resolved_model_spec, resolved_tool_approval_mode = await resolve_agent_run_config(
             model_spec, tool_approval_mode, scope.agent_item, scope.agent_backend, db
         )
 
-    run_input_message = _prepare_run_input_message(
-        run_type=run_type,
+    # =========================================================================
+    # Step 6: 构造 + 持久化 AgentRunInputMessage (输入正文)
+    # -------------------------------------------------------------------------
+    # AgentRunInputMessage 是独立的 message 记录: 存用户的原始输入文本 + 图片 + resume checkpoint
+    # Run ORM 本身只存元数据 (model_spec, tool_approval_mode 等), 不存输入正文
+    # 这样设计: 输入消息和运行元数据分离, 一条输入可以被多个 Run 引用
+    # =========================================================================
+    run_input_message = _prepare_run_input_message(                      # 构造标准输入消息 dict
+        run_type=run_type,                                               #   chat → 带 input_message, resume → 带 resume checkpoint
         input_message=input_message,
         resume=resume,
         request_id=request_id,
@@ -493,18 +569,27 @@ async def create_agent_run_view(
         meta=meta,
     )
 
-    persisted_input_message = await create_agent_run_input_message(
+    persisted_input_message = await create_agent_run_input_message(      # 写入 message ORM 表 (flush, 还没 commit)
         db=db,
         conversation_id=scope.conversation.id,
         request_id=request_id,
         input_message=run_input_message,
     )
-    input_payload = {
+
+    # =========================================================================
+    # Step 7: 构造 input_payload + 继承父 Run 来源信息 (resume 场景)
+    # -------------------------------------------------------------------------
+    # input_payload 存在 Run ORM 里, 是 Worker 启动时需要的配置快照
+    # resume 场景必须继承父 Run 的 source/channel/external_id/origin_metadata
+    #   (因为 checkpoint 是在那个来源下创建的, 恢复也要保持一致)
+    # =========================================================================
+    input_payload = {                                                    # 固化本次运行的模型配置快照
         "model_spec": resolved_model_spec,
         "tool_approval_mode": resolved_tool_approval_mode,
     }
-    if run_type == "resume" and scope.parent_run is not None:
-        if source is None:
+
+    if run_type == "resume" and scope.parent_run is not None:            # resume → 从父 Run 继承来源信息
+        if source is None:                                               #   source 没显式传 → 用父 Run 的
             source = getattr(scope.parent_run, "source", None) or "chat"
         if channel is None:
             channel = getattr(scope.parent_run, "channel", None) or "web"
@@ -512,10 +597,19 @@ async def create_agent_run_view(
             external_id = getattr(scope.parent_run, "external_id", None)
         if origin_metadata is None:
             origin_metadata = getattr(scope.parent_run, "origin_metadata", None) or {}
-    else:
+    else:                                                                # chat / subagent → 用默认值
         source = source or "chat"
         channel = channel or "web"
 
+    # =========================================================================
+    # Step 8: persist_agent_run_record 创建 AgentRun ORM + commit + enqueue
+    # -------------------------------------------------------------------------
+    # 内部做:
+    #   1. 创建 AgentRun ORM (status="pending", input_payload 存模型配置, message_id 关联输入消息)
+    #   2. 返回 (run, created) —— created=False 表示已存在 (并发窗口的二次幂等检查)
+    #   3. 只有 created=True 才调 _commit_and_enqueue
+    #      (保证 Run 先 commit 到 PostgreSQL, ARQ Worker 启动后才能查到)
+    # =========================================================================
     run, created = await persist_agent_run_record(
         agent_slug=agent_slug,
         conversation_thread_id=thread_id,
@@ -532,10 +626,11 @@ async def create_agent_run_view(
         external_id=external_id,
         origin_metadata=origin_metadata,
     )
-    if created:
-        await _commit_and_enqueue(db, run.id)
 
-    return _build_run_response(run)
+    if created:                                                          # 新创建的 Run (不是并发冲突下已有的)
+        await _commit_and_enqueue(db, run.id)                            #   commit 持久化 + 投递 ARQ Worker
+
+    return _build_run_response(run)                                      # 返回标准响应 dict (含 run_id / stream_url / status 等)
 
 
 async def _commit_and_enqueue(db: AsyncSession, run_id: str) -> None:
@@ -877,6 +972,20 @@ async def prepare_agent_run_creation_scope(
     )
 
 
+# =============================================================================
+# 链路 Step 4: enqueue_agent_run —— 把 Run 投递到 ARQ Worker 队列
+# -----------------------------------------------------------------------------
+# 上游调用方 (均在事务 commit **之后** 调用，保证 Run 已持久化到 PostgreSQL):
+#   - finalize_dispatch()             ← intake 派发成功后的 ARQ 投递
+#   - dispatch_next_request()         ← Run 完成后派发下一个排队请求
+#   - recover_pending_dispatches()    ← 服务重启后恢复未派发的 queued Run
+#   - SubagentRunService.start()      ← subagent 启动子代理 Run
+#
+# 幂等保障: job_id 固定为 f"run:{run_id}"，ARQ 内部用 job_id 做去重，
+#          同一个 job_id 重复 enqueue 会被静默忽略（不会重复执行）。
+#
+# 下游: ARQ Worker 收到后 → run_worker.process_agent_run(ctx, run_id)
+# =============================================================================
 async def enqueue_agent_run(run_id: str) -> None:
     """把已持久化的 Run 投递到 ARQ 后台 Worker 队列。
 
@@ -884,11 +993,14 @@ async def enqueue_agent_run(run_id: str) -> None:
     job_id 固定为 f"run:{run_id}"——ARQ 会用 job_id 做幂等：同一个 job_id 重复 enqueue 会被忽略。
 
     调用入口：
-      - run_submission_service.submit_run_command
-      - subagent_run_service.SubagentRunService.start
-      - run_worker.finally 块（dispatch 下一个排队请求）
+      - finalize_dispatch (agent_request_queue_service.py)
+      - dispatch_next_request (agent_request_queue_service.py)
+      - recover_pending_dispatches (agent_request_queue_service.py)
+      - SubagentRunService.start (subagent_run_service.py)
     """
-    queue = await get_arq_pool()
+    queue = await get_arq_pool()                                       # 获取 ARQ 连接池 (基于 Redis 的任务队列)
+    # enqueue_job 把任务序列化后写入 Redis 列表, ARQ Worker 监听并消费
+    # job_id=f"run:{run_id}" 确保同一个 Run 不会被 Worker 重复处理
     await queue.enqueue_job("process_agent_run", run_id, _job_id=f"run:{run_id}")
 
 
@@ -1028,13 +1140,33 @@ async def cancel_agent_run_view(*, run_id: str, current_uid: str, db: AsyncSessi
     return {"run": run.to_dict() if run else None}
 
 
+# =============================================================================
+# 链路 Step 7: stream_agent_run_events —— SSE 事件流 (前端订阅 Run 输出)
+# -----------------------------------------------------------------------------
+# 上游: 前端通过 FastAPI StreamingResponse 端点订阅 (GET /agent/runs/{run_id}/events)
+# 下游: list_run_stream_events(run_id, after_seq) —— 从 Redis Stream 拉取事件
+#       (Redis Stream 由 run_worker.process_agent_run 在执行期间通过 append_run_stream_event 写入)
+#
+# 完整事件流链路:
+#   run_worker.process_agent_run 执行 LangGraph  → append_run_stream_event 写入 Redis Stream
+#                                              ↑↓ XADD                      ↓ XREAD
+#   list_run_stream_events 返回新事件 ←────────────────────────────────────────
+#       ↓
+#   stream_agent_run_events yield SSE format → FastAPI StreamingResponse → 前端
+#
+# 核心机制:
+#   1. 轮询 Redis Stream (XREAD) —— Worker 每产生一个 token/chunk 就 XADD
+#   2. 前端断线重连: 传 after_seq=上次最后一条事件的 event_id → 只拉增量
+#   3. 心跳: 定期发 SSE 注释行保持长连接
+#   4. 终态兜底: 若 Redis Stream 没收到 "end" 事件但 DB 里 Run 已终态 → 补一条 synthetic "end"
+# =============================================================================
 async def stream_agent_run_events(
     *,
-    run_id: str,
-    after_seq: str,
-    current_uid: str,
-    verbose: bool = True,
-) -> AsyncIterator[str]:
+    run_id: str,                                                        # AgentRun 主键
+    after_seq: str,                                                     # 前端传来的游标 (上次最后一条事件的 event_id)
+    current_uid: str,                                                   # 当前用户 (权限校验: 只能读自己的 Run)
+    verbose: bool = True,                                               # True=完整 envelope, False=压缩版 (subagent 内部工具用)
+) -> AsyncIterator[str]:                                                # 异步生成器, 逐条 yield SSE 格式字符串
     """SSE 事件流端点——前端订阅 Run 执行事件的核心循环。
 
     工作原理（轮询 + 心跳 + 终态兜底）：
@@ -1057,25 +1189,26 @@ async def stream_agent_run_events(
 
     调用入口：agent_router.stream_agent_run_events —— FastAPI StreamingResponse 端点
     """
-    started_at = utc_now_naive()
-    last_heartbeat_ts = started_at
+    started_at = utc_now_naive()                                        # SSE 连接建立时间 (用于超时判定)
+    last_heartbeat_ts = started_at                                       # 上次心跳时间
 
-    last_seq = normalize_after_seq(after_seq)
+    last_seq = normalize_after_seq(after_seq)                            # 归一化游标: "0-0" 或 Redis Stream event_id
 
     try:
-        while True:
+        while True:                                                      # 主循环: 查 DB → 拉 Redis Stream → 发事件 → 等下次
             try:
+                # 每轮循环都查一次 PostgreSQL, 确认 Run 仍存在且归属正确
                 async with pg_manager.get_async_session_context() as db:
                     repo = AgentRunRepository(db)
-                    run = await repo.get_run_for_user(run_id, str(current_uid))
+                    run = await repo.get_run_for_user(run_id, str(current_uid))  # 归属校验 + 状态读取
                     if not run:
                         yield format_sse({"run_id": run_id, "message": "运行任务不存在"}, event="error")
-                        return
+                        return                                           # Run 不存在 → 发 error 事件后退出
             except asyncio.CancelledError:
-                raise
+                raise                                                    # 客户端断连 → 不吞掉, 让上层处理
             except Exception as e:
                 logger.warning(f"Run SSE DB error for run {run_id}: {e}")
-                yield format_sse(
+                yield format_sse(                                        # DB 异常 → 发 error 事件后退出
                     {
                         "run_id": run_id,
                         "message": "运行事件流暂时不可用，请重连",
@@ -1085,11 +1218,12 @@ async def stream_agent_run_events(
                 )
                 return
 
+            # 从 Redis Stream 拉取增量事件 (只拉 after_seq 之后的, 最多 200 条)
             try:
                 events = await list_run_stream_events(run_id, after_seq=last_seq, limit=200)
             except Exception as e:
                 logger.warning(f"Run SSE redis error for run {run_id}: {e}")
-                yield format_sse(
+                yield format_sse(                                        # Redis 异常 → 发 error 事件后退出
                     {
                         "run_id": run_id,
                         "message": "运行事件流暂时不可用，请重连",
@@ -1099,38 +1233,42 @@ async def stream_agent_run_events(
                 )
                 return
 
-            emitted_terminal = False
-            for event in events:
-                seq = str(event.get("seq") or "0-0")
-                last_seq = seq
-                event_type = event.get("event_type") or "message"
-                envelope = event.get("payload") or {}
-                if not verbose and isinstance(envelope, dict):
+            emitted_terminal = False                                     # 本轮是否发过终态事件
+            for event in events:                                         # 遍历每条 Redis Stream 事件
+                seq = str(event.get("seq") or "0-0")                     # event_id (Redis Stream 的 ID, 如 "1719822945000-0")
+                last_seq = seq                                           # 更新游标 (下次轮询从这里继续)
+                event_type = event.get("event_type") or "message"        # 事件类型: messages / tool_call / metadata / end / error 等
+                envelope = event.get("payload") or {}                    # envelope JSON (Worker 写入时的完整包装)
+                if not verbose and isinstance(envelope, dict):           # 非 verbose 模式: 压缩 envelope
                     envelope = _compact_run_event_envelope(envelope)
                     if envelope is None:
                         continue
-                yield format_sse(envelope, event=event_type, event_id=seq)
-                if event_type == "end":
-                    emitted_terminal = True
+                yield format_sse(envelope, event=event_type, event_id=seq)  # 格式化为 SSE: event: xxx\nid: yyy\ndata: {...}\n\n
+                if event_type == "end":                                  # Worker 已发终态事件
+                    emitted_terminal = True                              # 标记已收到终态
 
-            if emitted_terminal:
+            if emitted_terminal:                                         # Worker 正常发了 end → 结束 SSE 流
                 return
 
+            # --- 终态兜底 ---
+            # 如果 Run 在 PostgreSQL 里已经是终态, 但 Redis Stream 里没有事件
+            # (可能 Worker 在发 end 事件前就崩了), 则补发一条 synthetic end 事件后退出
             if (
-                run.status in TERMINAL_RUN_STATUSES
-                and not bool(getattr(run, "runtime_cleanup_pending", False))
-                and not events
+                run.status in TERMINAL_RUN_STATUSES                      # Run 在 DB 里已是终态
+                and not bool(getattr(run, "runtime_cleanup_pending", False))  # 且没有待清理的 runtime
+                and not events                                           # 且 Redis Stream 没任何事件可发
             ):
-                terminal_seq = last_seq
+                terminal_seq = last_seq                                  # 复用最后一条 event_id (或从头查)
                 if terminal_seq in {"", "0-0"}:
-                    terminal_seq = await get_last_run_stream_seq(run_id)
+                    terminal_seq = await get_last_run_stream_seq(run_id)  # 查 Redis Stream 的最后一条 event_id
                 if terminal_seq in {"", "0-0"}:
                     terminal_seq = None
+                # 构造 synthetic end envelope
                 terminal_envelope = build_run_event_envelope(
                     run_id=run_id,
                     thread_id=run.conversation_thread_id,
                     event_type="end",
-                    payload={"status": run.status, "request_id": run.request_id},
+                    payload={"status": run.status, "request_id": run.request_id},  # 从 DB 状态构造
                     created_at=utc_now_naive().isoformat(),
                 )
                 if not verbose:
@@ -1142,18 +1280,19 @@ async def stream_agent_run_events(
                 )
                 return
 
+            # --- 心跳 + 超时 ---
             now = utc_now_naive()
-            elapsed_seconds = (now - started_at).total_seconds()
-            heartbeat_elapsed = (now - last_heartbeat_ts).total_seconds()
-            if heartbeat_elapsed >= SSE_HEARTBEAT_SECONDS:
-                yield format_heartbeat()
+            elapsed_seconds = (now - started_at).total_seconds()          # SSE 总连接时长
+            heartbeat_elapsed = (now - last_heartbeat_ts).total_seconds() # 距上次心跳时长
+            if heartbeat_elapsed >= SSE_HEARTBEAT_SECONDS:                # 到达心跳间隔 (默认 15s)
+                yield format_heartbeat()                                  # 发 SSE 注释行 (": heartbeat\\n\\n")
                 last_heartbeat_ts = now
 
-            if elapsed_seconds >= SSE_MAX_CONNECTION_MINUTES * 60:
-                return
+            if elapsed_seconds >= SSE_MAX_CONNECTION_MINUTES * 60:        # 超过最大连接时长 (默认 2h)
+                return                                                    # 主动断开 (前端应该重连)
 
-            await asyncio.sleep(SSE_POLL_INTERVAL_SECONDS)
-    except asyncio.CancelledError:
+            await asyncio.sleep(SSE_POLL_INTERVAL_SECONDS)                # 轮询间隔 (默认 0.5s)
+    except asyncio.CancelledError:                                        # 客户端断连 → 正常退出
         return
 
 

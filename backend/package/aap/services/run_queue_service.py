@@ -1,3 +1,27 @@
+# =============================================================================
+# 链路 Step 6: run_queue_service —— Redis 基础设施层
+# -----------------------------------------------------------------------------
+# 本模块是整个消息投递流程的 **最后一公里**，负责：
+#   写入端 (Worker): append_run_stream_event → Redis Stream (XADD)
+#   读取端 (SSE):     list_run_stream_events ← Redis Stream (XRANGE after_seq cursor)
+#   取消信号:         publish_cancel_signal → Redis key + Pub/Sub 双机制
+#   ARQ 连接池:       get_arq_pool → ARQ enqueue_job 用
+#
+# 为什么用 Redis Stream 而不是 Pub/Sub?
+#   - Pub/Sub 即发即弃, 前端断线重连会丢消息
+#   - Redis Stream 支持 XADD + XRANGE + after_seq 游标, 前端断线重连后
+#     从上次 seq 继续读, 保证消息不丢
+#
+# Redis Stream 存储格式:
+#   Key: run:events:{run_id}
+#   Value (每条事件): event_id + {event_type, payload(JSON envelope), ts(ms)}
+#   TTL: 每次写入后刷新 7200s, 活跃 Stream 不过期, 空闲 2h 后自动清理
+#   MAXLEN: 可选裁剪, 只保留最近 N 条事件 (节省内存)
+#
+# 上游写入: run_worker.process_agent_run (每个 LangGraph chunk)
+# 下游读取: stream_agent_run_events → SSE → 前端
+# =============================================================================
+
 """Run queue/redis helpers.
 
 【模块职责】AgentRun 的 **Redis 事件流** 和 **取消信号** 基础设施层。
@@ -347,6 +371,18 @@ async def clear_cancel_signal(run_id: str) -> None:
 
 # ==================== 事件流 ====================
 
+# =============================================================================
+# 链路 Step 6-1: append_run_stream_event —— Worker 写入 Redis Stream
+# -----------------------------------------------------------------------------
+# 上游: run_worker.process_agent_run 执行 LangGraph 时, 每个 chunk 都调本函数
+# 下游: Redis Stream (XADD) → list_run_stream_events (SSE 拉取)
+#
+# Redis Stream 格式:
+#   Key:   run:events:{run_id}
+#   Value: event_id + {event_type, payload=JSON(envelope), ts}
+#   TTL:   每次写入后 7200s
+#   MAXLEN: 可选裁剪 (RUN_EVENTS_STREAM_MAXLEN)
+# =============================================================================
 async def append_run_stream_event(run_id: str, event_type: str, payload: dict, *, thread_id: str | None = None) -> str:
     """向 Run 的 Redis Stream 追加一条事件（XADD），返回生成的 event_id。
 
@@ -370,41 +406,58 @@ async def append_run_stream_event(run_id: str, event_type: str, payload: dict, *
       - run_worker.ChunkedEventWriter.flush() —— loading 事件批量写入
       - run_worker._append_run_event_best_effort() —— 所有其他事件类型
     """
-    redis = await get_redis_client()
-    key = _event_stream_key(run_id)
-    now = datetime.now(tz=UTC)
-    now_ms = int(now.timestamp() * 1000)
-    event_thread_id = thread_id or _payload_thread_id(payload)  # 优先用参数，否则从 payload.chunk 提取
-    envelope = build_run_event_envelope(  # 构造 envelope 包装
+    redis = await get_redis_client()                                    # 获取 Redis 异步客户端 (单例)
+    key = _event_stream_key(run_id)                                     # 构造 Stream key: run:events:{run_id}
+    now = datetime.now(tz=UTC)                                          # 当前 UTC 时间
+    now_ms = int(now.timestamp() * 1000)                                # 毫秒时间戳 (Redis Stream event_id 的高位用)
+    event_thread_id = thread_id or _payload_thread_id(payload)          # thread_id: 参数优先, 否则从 payload.chunk 自动提取
+    envelope = build_run_event_envelope(                                # 构造事件 envelope (统一外壳, schema_version=1)
         run_id=run_id,
         event_type=event_type,
-        payload=payload or {},
+        payload=payload or {},                                          # envelope.payload 就是 Worker 传来的原始 payload
         thread_id=event_thread_id,
-        created_at=now.isoformat(),
+        created_at=now.isoformat(),                                     # ISO 8601 时间字符串
     )
-    fields = {
-        "event_type": event_type,
-        "payload": json.dumps(envelope, ensure_ascii=False),  # envelope 整体 JSON 序列化后存 payload 字段
-        "ts": str(now_ms),
+    fields = {                                                          # 要写入 Redis Stream 的字段 dict
+        "event_type": event_type,                                       # 事件类型 (messages/tool_call/metadata/end/error...)
+        "payload": json.dumps(envelope, ensure_ascii=False),            # envelope 整体 JSON 序列化 (中文不转义)
+        "ts": str(now_ms),                                              # 毫秒时间戳字符串
     }
 
     kwargs = {}
-    if RUN_EVENTS_STREAM_MAXLEN > 0:  # 配置了 maxlen → 只保留最近 N 条
-        kwargs["maxlen"] = RUN_EVENTS_STREAM_MAXLEN
-        kwargs["approximate"] = True  # 近似裁剪（性能更好，Redis 不保证精确 maxlen）
+    if RUN_EVENTS_STREAM_MAXLEN > 0:                                    # 配置了 MAXLEN 裁剪
+        kwargs["maxlen"] = RUN_EVENTS_STREAM_MAXLEN                     # 只保留最近 N 条 (节省内存)
+        kwargs["approximate"] = True                                    # 近似裁剪 (更快, Redis 不保证精确 N 条)
 
-    event_id = await redis.xadd(key, fields, **kwargs)  # XADD：追加到 Stream
-    await redis.expire(key, RUN_EVENTS_STREAM_TTL_SECONDS)  # 每次写入后刷新 TTL（保证活跃 Stream 不过期）
-    return str(event_id)
+    event_id = await redis.xadd(key, fields, **kwargs)                  # XADD: 追加事件到 Stream, 返回 event_id
+    await redis.expire(key, RUN_EVENTS_STREAM_TTL_SECONDS)              # 每次写入后刷新 TTL (7200s), 保证活跃 Stream 不过期
+    return str(event_id)                                                # 返回 event_id (如 "1712345678901-0"), 前端用它做断线重连游标
 
 
+# =============================================================================
+# 链路 Step 6-2: list_run_stream_events —— SSE 从 Redis Stream 拉取事件
+# -----------------------------------------------------------------------------
+# 上游: stream_agent_run_events (agent_run_service.py) 每轮循环调一次
+# 下游: Redis Stream (XRANGE) → 返回事件列表 → 格式化为 SSE → 前端
+#
+# 核心机制: 游标模式 (after_seq cursor)
+#   - 前端首次连接: after_seq="0-0" → XRANGE key "-" "+" (从头读所有事件)
+#   - 前端断线重连: after_seq=上次最后一条 event_id → XRANGE key "({last_seq}" "+" (只读增量)
+#   - 这保证了前端断线重连后消息不丢
+#
+# Redis XRANGE 说明:
+#   XRANGE key min max COUNT N
+#   - min="-" 表示 Stream 最老的元素
+#   - max="+" 表示 Stream 最新的元素
+#   - min="({after_seq" 表示严格大于 after_seq 的元素 (不包含 after_seq 本身)
+# =============================================================================
 async def list_run_stream_events(
-    run_id: str,
+    run_id: str,                                                        # AgentRun 主键
     *,
-    after_seq: str = "0-0",
-    limit: int = 200,
+    after_seq: str = "0-0",                                             # 前端游标: "0-0" 从头读, 或上次 event_id (如 "1712345678901-0")
+    limit: int = 200,                                                   # 最多返回条数 (防止一次性返回过多)
 ) -> list[dict]:
-    """从 Redis Stream 正向读取 Run 事件（XREAD/XRANGE 游标模式）。
+    """从 Redis Stream 正向读取 Run 事件（XRANGE 游标模式）。
 
     这是前端 SSE endpoint 用的——前端把上次收到的最后一条事件的 seq 作为 after_seq 传过来，
     后端从 after_seq 之后继续读。这保证了断线重连后消息不丢。
@@ -418,24 +471,26 @@ async def list_run_stream_events(
         list[dict]: 事件列表，每个元素形如
           {"seq": "1712345678901-0", "event_type": "messages", "payload": {...envelope...}, "ts": 1712345678901}
 
-    调用入口：agent_router.stream_agent_run_events —— SSE 拉取端点
+    调用入口：agent_run_service.stream_agent_run_events —— SSE 拉取端点
     """
-    redis = await get_redis_client()
-    key = _event_stream_key(run_id)
-    # XRANGE：after_seq="0-0" 时从 "-"（Stream 最老）开始；否则从 "({after_seq}" 开始（排除 after_seq 本身）
+    redis = await get_redis_client()                                    # 获取 Redis 异步客户端 (单例)
+    key = _event_stream_key(run_id)                                     # 构造 Stream key: run:events:{run_id}
+    # XRANGE 参数 min:
+    #   after_seq="0-0" / "" → min="-"  (从头读, Redis "-" 是 Stream 最老元素)
+    #   其他 → min="({after_seq}"       (从 after_seq 之后开始, 括号表示不包含 after_seq 本身)
     start = "-" if after_seq in {"0-0", ""} else f"({after_seq}"
-    rows = await redis.xrange(key, min=start, max="+", count=limit)
-    events = []
+    rows = await redis.xrange(key, min=start, max="+", count=limit)      # XRANGE: 正向遍历, min=起始, max="+" 到最新, COUNT=最多条数
+    events = []                                                          # 返回结果列表
 
-    for event_id, fields in rows:
-        payload_raw = fields.get("payload") or "{}"
+    for event_id, fields in rows:                                        # 遍历 XRANGE 返回的 (event_id, fields_dict) 对
+        payload_raw = fields.get("payload") or "{}"                      # 取出 Worker 写入的 payload 字段 (JSON 字符串)
         try:
-            payload = json.loads(payload_raw)
+            payload = json.loads(payload_raw)                            # 反序列化为 envelope dict
         except Exception:
-            payload = {}
+            payload = {}                                                 # JSON 解析失败 → 兜底空 dict
 
-        event_type = fields.get("event_type") or "message"
-        # 兼容旧数据（schema_version != 1）—— 兜底构造 envelope
+        event_type = fields.get("event_type") or "message"              # 事件类型 (messages/tool_call/metadata/end/error...)
+        # 兼容旧数据: 如果 envelope schema_version != 1 (老版本 Worker 写的), 兜底构造新版 envelope
         if not isinstance(payload, dict) or payload.get("schema_version") != 1:
             payload = {
                 "schema_version": 1,
@@ -446,13 +501,13 @@ async def list_run_stream_events(
                 "created_at": None,
             }
 
-        ts_value = fields.get("ts")
-        events.append(
+        ts_value = fields.get("ts")                                     # 毫秒时间戳字符串
+        events.append(                                                   # 组装成 SSE 层需要的 dict 格式
             {
-                "seq": str(event_id),
-                "event_type": event_type,
-                "payload": payload,
-                "ts": int(ts_value) if ts_value else None,
+                "seq": str(event_id),                                    # event_id (如 "1712345678901-0"), 前端下次当 after_seq 传回来
+                "event_type": event_type,                                # 事件类型
+                "payload": payload,                                      # envelope dict (含 schema_version=1)
+                "ts": int(ts_value) if ts_value else None,               # 毫秒时间戳 (int)
             }
         )
     return events
