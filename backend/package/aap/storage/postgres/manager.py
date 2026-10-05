@@ -22,9 +22,10 @@ from aap.utils import logger
 from aap.utils.singleton import SingletonMeta
 
 AGENT_RUN_TERMINAL_STATUS_SQL = ", ".join(f"'{status}'" for status in AGENT_RUN_TERMINAL_STATUSES)
-BUSINESS_SCHEMA_VERSION = 2
-KNOWLEDGE_SCHEMA_VERSION = 1
-SCHEMA_VERSION_TABLE = "aap_schema_migrations"
+
+BUSINESS_SCHEMA_VERSION = 2       # 业务域 (User/Project/Conversation/AgentRun 等) 当前 Schema 版本
+KNOWLEDGE_SCHEMA_VERSION = 1      # 知识库域 (KnowledgeBase/KnowledgeFile/Graph 等) 当前 Schema 版本
+SCHEMA_VERSION_TABLE = "aap_schema_migrations"  # 版本记录表名 (类 Alembic 的轻量自建方案)
 AGENT_RUN_LEASE_SCHEMA_STATEMENTS = (
     "ALTER TABLE IF EXISTS agent_runs ADD COLUMN IF NOT EXISTS worker_id VARCHAR(128)",
     "ALTER TABLE IF EXISTS agent_runs ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMP WITHOUT TIME ZONE",
@@ -241,21 +242,38 @@ RUNTIME_SCOPE_SCHEMA_STATEMENTS = (
 
 
 class PostgresManager(metaclass=SingletonMeta):
-    """PostgreSQL 数据库管理器 - 支持知识库和业务数据"""
+    """PostgreSQL 数据库管理器 - 支持知识库和业务数据
 
-    # 知识库 PostgreSQL URL 环境变量名
+    使用 SingletonMeta 元类确保全局唯一实例。模块 import 时创建空实例，
+    真正的连接池和引擎初始化由 initialize() 方法完成 (支持延迟初始化)。
+
+    为什么要两套连接池?
+      - async_engine (SQLAlchemy): 业务代码走 Repository 模式统一使用 ORM
+      - langgraph_pool (psycopg): LangGraph AsyncPostgresSaver 基于原生 psycopg API,
+        不经过 SQLAlchemy, 需要独立连接池; 且强依赖 autocommit=True
+    """
+
+    # PostgreSQL URL 环境变量名 (docker-compose.yml 中定义 POSTGRES_URL=postgresql+asyncpg://...)
     KB_DATABASE_URL_ENV = "POSTGRES_URL"
 
     def __init__(self):
-        self.async_engine = None
-        self.AsyncSession = None
-        self.langgraph_pool = None
-        self.langgraph_checkpointer = None
-        self._langgraph_checkpointer_setup = False
-        self._initialized = False
+        """构造函数只初始化状态字段，不建立任何实际连接。
+
+        设计意图: 让模块 import 过程无副作用，方便测试和延迟初始化。
+        """
+        self.async_engine = None          # SQLAlchemy 异步引擎 (业务 ORM 用)
+        self.AsyncSession = None          # async_sessionmaker 会话工厂
+        self.langgraph_pool = None        # psycopg 原生异步连接池 (LangGraph Checkpoint 用)
+        self.langgraph_checkpointer = None  # LangGraph AsyncPostgresSaver 实例
+        self._langgraph_checkpointer_setup = False  # checkpoint 表是否已创建/校验
+        self._initialized = False         # initialize() 是否已成功执行
 
     def initialize(self):
-        """初始化数据库连接"""
+        """建立 SQLAlchemy 异步引擎 + psycopg 原生连接池 + 异步会话工厂。
+
+        这是整个 PostgreSQL 集成的入口，storage_migration.py 和 lifespan.py 都会调用它。
+        使用幂等设计: 多次调用只会真正初始化一次。
+        """
         if self._initialized:
             return
 
@@ -268,37 +286,33 @@ class PostgresManager(metaclass=SingletonMeta):
             return
 
         try:
-            # 创建异步 SQLAlchemy 引擎
+            # ========== 第一套: SQLAlchemy 异步引擎 (业务 ORM 用) ==========
             self.async_engine = create_async_engine(
                 db_url,
                 json_serializer=lambda obj: json.dumps(obj, ensure_ascii=False),
                 json_deserializer=json.loads,
-                pool_pre_ping=True,
-                pool_recycle=1800,
-                pool_size=10,
-                max_overflow=20,
+                pool_pre_ping=True,    # 每次取连接前先 ping, 防止服务端已断开的"死连接"
+                pool_recycle=1800,     # 每 30 分钟强制回收连接, 避开 PG 服务端 idle_in_transaction_session_timeout
+                pool_size=10,          # 连接池常驻 10 个连接
+                max_overflow=20,       # 高峰期最多再扩 20 个 (总共 30)
             )
 
-            # 创建异步会话工厂
+            # 异步会话工厂 - 所有 Repository 的 session 都从这里来
             self.AsyncSession = async_sessionmaker(
                 bind=self.async_engine,
                 class_=AsyncSession,
-                expire_on_commit=False,
+                expire_on_commit=False,  # commit 后对象不过期, 避免后续访问属性再查 DB
             )
 
-            # ==========================================
-            # 2. 为 LangGraph 专门初始化一个原生 psycopg_pool
-            # ==========================================
-            # ⚠️ 注意：psycopg 不认识 "+asyncpg" 这样的 SQLAlchemy 方言标识。
-            # 如果你的 db_url 是 "postgresql+asyncpg://user:pwd@host/db"，
-            # 需要把它清洗成标准的 "postgresql://user:pwd@host/db"
+            # ========== 第二套: psycopg 原生异步连接池 (LangGraph Checkpoint 用) ==========
+            # ⚠️ psycopg 不认识 "+asyncpg" 这样的 SQLAlchemy 方言标识,
+            # 必须把 "postgresql+asyncpg://..." 清洗成标准的 "postgresql://..."
             langgraph_db_url = db_url.replace("+asyncpg", "").replace("+psycopg", "")
 
-            # 创建 LangGraph 专属连接池
             self.langgraph_pool = AsyncConnectionPool(
                 conninfo=langgraph_db_url,
-                max_size=10,  # 根据你的 Agent 并发情况设置，通常 5-10 足够了
-                kwargs={"autocommit": True},  # LangGraph Checkpoint 强依赖 autocommit
+                max_size=10,
+                kwargs={"autocommit": True},  # ⭐ LangGraph Checkpoint 强依赖 autocommit
                 check=AsyncConnectionPool.check_connection,
             )
 
@@ -306,7 +320,7 @@ class PostgresManager(metaclass=SingletonMeta):
             logger.info(f"PostgreSQL manager initialized for knowledge base: {db_url.split('@')[0]}://***")
         except Exception as e:
             logger.error(f"Failed to initialize PostgreSQL manager: {e}")
-            # 不抛出异常，允许应用启动，但在使用时会报错
+            # 不抛异常, 允许应用启动, 但后续使用时会抛 RuntimeError
 
     def _check_initialized(self):
         """检查是否已初始化"""
@@ -323,13 +337,18 @@ class PostgresManager(metaclass=SingletonMeta):
         return self.langgraph_checkpointer
 
     async def setup_langgraph_checkpointer(self) -> AsyncPostgresSaver:
-        """跨进程串行创建 LangGraph checkpoint 表并返回共享 checkpointer。"""
+        """跨进程串行创建 LangGraph checkpoint 表并返回共享 checkpointer。
+
+        使用 PostgreSQL Advisory Lock (94721802) 串行化多个并发迁移器:
+        如果同时启动多个 storage-migration 容器，只有一个能拿到锁执行建表，
+        其他的会阻塞等待。Session 级锁不随事务回滚释放，解锁失败时销毁物理连接。
+        """
         checkpointer = self.get_langgraph_checkpointer()
         if not self._langgraph_checkpointer_setup:
             async with self.langgraph_pool.connection() as connection:
                 await connection.execute("SELECT pg_advisory_lock(94721802)")
                 try:
-                    await checkpointer.setup()
+                    await checkpointer.setup()  # LangGraph 内部的建表逻辑
                 finally:
                     try:
                         cursor = await connection.execute("SELECT pg_advisory_unlock(94721802)")
@@ -337,7 +356,7 @@ class PostgresManager(metaclass=SingletonMeta):
                         if not row or row[0] is not True:
                             raise RuntimeError("Failed to release LangGraph checkpoint advisory lock")
                     except BaseException:
-                        # Session 级锁不随事务回滚释放，解锁失败时必须销毁物理连接。
+                        # Session 级锁不随事务回滚释放, 解锁失败时必须销毁物理连接
                         await connection.close()
                         raise
                 self._langgraph_checkpointer_setup = True
@@ -346,7 +365,12 @@ class PostgresManager(metaclass=SingletonMeta):
 
     @asynccontextmanager
     async def schema_migration_lock(self):
-        """用独立 PostgreSQL session 串行化唯一 Schema migrator。"""
+        """用独立 PostgreSQL session 串行化唯一 Schema migrator。
+
+        用途: storage_migration.py 启动时先拿锁, 确保同一时刻只有一个迁移器在跑。
+        使用 pg_advisory_lock + hashtextextended: 字符串锁scope哈希为64位整数key,
+        避免硬编码冲突。Session 级锁, 事务提交不影响锁持有。
+        """
         self._check_initialized()
         async with self.async_engine.connect() as conn:
             params = {"lock_scope": "aap:schema-migration"}
@@ -365,7 +389,14 @@ class PostgresManager(metaclass=SingletonMeta):
                     raise RuntimeError("Failed to release AAP schema migration advisory lock")
 
     async def create_schema_version_table(self) -> None:
-        """创建轻量 Schema 版本表；仅允许迁移器调用。"""
+        """创建轻量 Schema 版本表；仅允许迁移器调用。
+
+        表结构:
+          - domain: VARCHAR(32) PRIMARY KEY → "business" 或 "knowledge"
+          - version: INTEGER CHECK (version > 0)
+          - applied_at: TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        这是一个自建的轻量版本管理 (类 Alembic), 足够用且无额外依赖。
+        """
         self._check_initialized()
         async with self.async_engine.begin() as conn:
             await conn.execute(
@@ -381,7 +412,10 @@ class PostgresManager(metaclass=SingletonMeta):
             )
 
     async def get_schema_versions(self) -> dict[str, int]:
-        """读取当前数据库已完成的 AAP Schema 版本。"""
+        """读取当前数据库已完成的 AAP Schema 版本。
+
+        返回字典如 {"business": 2, "knowledge": 1}。版本表不存在时返回空 dict。
+        """
         self._check_initialized()
         async with self.async_engine.connect() as conn:
             exists = await conn.scalar(
@@ -394,7 +428,10 @@ class PostgresManager(metaclass=SingletonMeta):
             return {str(row.domain): int(row.version) for row in rows}
 
     async def record_schema_version(self, domain: str, version: int) -> None:
-        """在对应域迁移完整成功后记录当前版本。"""
+        """在对应域迁移完整成功后记录当前版本。
+
+        ON CONFLICT (domain) DO UPDATE: 支持幂等调用, 重复执行也安全。
+        """
         self._check_initialized()
         async with self.async_engine.begin() as conn:
             await conn.execute(
@@ -410,11 +447,16 @@ class PostgresManager(metaclass=SingletonMeta):
             )
 
     async def require_current_schema(self, *, include_knowledge: bool) -> None:
-        """只读校验运行进程需要的 Schema 域均为精确当前版本。"""
+        """只读校验运行进程需要的 Schema 域均为精确当前版本。
+
+        由 lifespan.py 启动序列调用。设计意图: 强制要求 storage_migration 先跑完,
+        否则 API 拒绝启动 (抛 RuntimeError → uvicorn 退出)。
+        避免 "代码期望有某个字段, 但 DB 里没有" 导致的运行时崩溃。
+        """
         versions = await self.get_schema_versions()
-        required = {"business": BUSINESS_SCHEMA_VERSION}
+        required = {"business": BUSINESS_SCHEMA_VERSION}   # business=2
         if include_knowledge:
-            required["knowledge"] = KNOWLEDGE_SCHEMA_VERSION
+            required["knowledge"] = KNOWLEDGE_SCHEMA_VERSION   # knowledge=1
         mismatches = [
             f"{domain}={versions.get(domain, 'missing')} (required {version})"
             for domain, version in required.items()
@@ -425,14 +467,26 @@ class PostgresManager(metaclass=SingletonMeta):
             raise RuntimeError(f"Database schema migration is incomplete or incompatible: {detail}")
 
     async def create_knowledge_tables(self):
-        """创建完整模式使用的知识与评估表。"""
+        """创建完整模式使用的知识与评估表。
+
+        使用 KnowledgeBase.metadata.create_all 自动扫描所有继承自 KnowledgeBase 的 ORM 模型,
+        生成 CREATE TABLE IF NOT EXISTS 语句。仅在 business_version 为 None (全新库) 时调用。
+        """
         self._check_initialized()
         async with self.async_engine.begin() as conn:
             await conn.run_sync(KnowledgeBase.metadata.create_all)
         logger.info("PostgreSQL knowledge tables created/checked")
 
     async def create_business_tables(self):
-        """创建所有业务数据表"""
+        """创建所有业务数据表 (首次部署的全新库)。
+
+        使用 BusinessBase.metadata.create_all 自动扫描所有继承自 BusinessBase 的 ORM 模型
+        (User/Project/Conversation/AgentRun/Agent/Skill/McpServer 等),
+        生成 CREATE TABLE IF NOT EXISTS 语句。表结构定义见 models_business.py。
+
+        注意: 这个方法只在 business_version 为 None 时被调用一次,
+        后续增量字段演进走 ensure_business_schema() 里的裸 SQL ALTER TABLE。
+        """
         self._check_initialized()
         async with self.async_engine.begin() as conn:
             await conn.run_sync(BusinessBase.metadata.create_all)
@@ -820,7 +874,17 @@ class PostgresManager(metaclass=SingletonMeta):
                 await conn.execute(text(stmt))
 
     async def ensure_business_schema(self):
-        """确保业务 schema 包含后续新增字段（运行时 schema 演进）。"""
+        """确保业务 schema 包含后续新增字段 (运行时 Schema 演进)。
+
+        这个方法是项目演进的关键机制:
+        - 旧库升级不需要 DROP TABLE, 而是逐条 ALTER TABLE ADD COLUMN IF NOT EXISTS
+        - 所有 SQL 都用 IF NOT EXISTS / DO $$ BEGIN IF NOT EXISTS ... END $$ 包装, 保证幂等
+        - 包含数据回填语句 (如 UPDATE ... SET ... WHERE ... IS NULL), 把旧数据补齐到新 schema
+        - 还会创建缺失的新表 (如 agent_envs, agent_run_requests 等)
+
+        这些语句只在 business_version < BUSINESS_SCHEMA_VERSION 时执行,
+        版本记录后下次启动就跳过了。
+        """
         self._check_initialized()
         stmts = [
             "ALTER TABLE IF EXISTS skills ADD COLUMN IF NOT EXISTS tool_dependencies JSONB DEFAULT '[]'::jsonb",
@@ -1337,7 +1401,11 @@ class PostgresManager(metaclass=SingletonMeta):
             await session.close()
 
     async def close(self):
-        """关闭引擎"""
+        """关闭所有连接池并重置状态。
+
+        由 lifespan.py 的 shutdown 阶段调用。关闭顺序: 先 async_engine (SQLAlchemy),
+        再 langgraph_pool (psycopg)。close 后再次调用 initialize() 可以重建连接。
+        """
         if self.async_engine:
             await self.async_engine.dispose()
 

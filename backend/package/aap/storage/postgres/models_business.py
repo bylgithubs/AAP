@@ -26,6 +26,9 @@ from aap.storage.minio.client import normalize_public_minio_url
 from aap.utils.datetime_utils import format_utc_datetime, utc_now_naive
 
 Base = declarative_base()
+# BusinessBase 被 manager.py 引用, 在 create_business_tables() 中通过
+# BusinessBase.metadata.create_all 一次性扫描所有继承自 Base 的模型类并建表
+# (User/Project/Conversation/AgentRun/Agent/Skill/McpServer 等)
 
 JSON_VALUE = JSON().with_variant(JSONB, "postgresql")
 

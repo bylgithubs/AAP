@@ -103,9 +103,25 @@ def _require_supported_version(
 
 
 async def main() -> None:
-    """独占迁移数据库 Schema，并在停机窗口切换历史文件 Owner。"""
+    """独占迁移数据库 Schema，并在停机窗口切换历史文件 Owner。
+
+    执行流程 (与 docker-compose.yml 配合, 在 API 启动前运行):
+      1. pg_manager.initialize()          建立连接池 (SQLAlchemy + psycopg)
+      2. schema_migration_lock()          抢 PostgreSQL Advisory Lock 串行化并发迁移器
+      3. create_schema_version_table()    创建版本记录表 (首次运行)
+      4. get_schema_versions()            读当前版本, 判断要不要跑迁移
+      5. create_business_tables()         全新库时用 ORM metadata.create_all 建基础表
+      6. import_v071_workdirs()           (可选) 导入 v0.7.1 历史 workdir 布局
+      7. ensure_business_schema()         裸 SQL ALTER TABLE 做运行时演进 (追加新字段/索引)
+      8. setup_langgraph_checkpointer()   跨进程串行建 LangGraph checkpoint 表
+      9. record_schema_version()          写入 business=2 版本号
+     10. create_knowledge_tables()         FULL 模式下创建知识库表 + 演进
+     11. _converge_database_state()       确保默认配置/内置 Skill/历史数据迁移
+    """
     pg_manager.initialize()
     try:
+        # ===== 阶段 1: 抢占迁移锁, 确保同一时刻只有一个 storage-migration 在跑 =====
+        # 使用 PostgreSQL Advisory Lock: 字符串 scope "aap:schema-migration" 哈希为 64 位整数 key
         async with pg_manager.schema_migration_lock():
             async with pg_manager.get_async_session_context() as session:
                 workdir_plan = await read_v071_workdir_plan(session)
@@ -116,9 +132,11 @@ async def main() -> None:
                 or _legacy_system_config_exists()
                 or runtime_storage_requires_quiescence()
             )
+            # 需要停机迁移时, 校验宿主脚本创建的一次性证明文件
             if requires_quiescence:
                 _require_quiescence_proof()
 
+            # ===== 阶段 2: 初始化版本记录表 =====
             await pg_manager.create_schema_version_table()
             versions = await pg_manager.get_schema_versions()
             business_version = versions.get("business")
@@ -126,13 +144,19 @@ async def main() -> None:
                 "business",
                 business_version,
                 BUSINESS_SCHEMA_VERSION,
-                upgrade_from=(1,),
+                upgrade_from=(1,),   # 允许从 v1 升级到 v2
             )
             if not lite_mode_enabled():
                 _require_supported_version("knowledge", versions.get("knowledge"), KNOWLEDGE_SCHEMA_VERSION)
 
+            # ===== 阶段 3: 全新库 → 用 ORM metadata.create_all 建基础表 =====
+            # BusinessBase.metadata.create_all 扫描所有继承自 BusinessBase 的 ORM 模型
+            # (User/Project/Conversation/AgentRun/Agent/Skill/McpServer 等),
+            # 自动生成 CREATE TABLE IF NOT EXISTS
             if business_version is None:
                 await pg_manager.create_business_tables()
+
+            # ===== 阶段 4: (可选) v0.7.1 历史 workdir 布局迁移 =====
             if migrates_workdirs:
                 await asyncio.to_thread(import_v071_workdirs, workdir_plan.workdirs, workdir_plan.conversations)
                 async with pg_manager.get_async_session_context() as session:
@@ -141,17 +165,24 @@ async def main() -> None:
                     await rewrite_v071_workdir_paths(session)
                     await verify_workdir_bindings(session)
                     await session.commit()
+
+            # ===== 阶段 5: 运行时 Schema 演进 → 裸 SQL ALTER TABLE 追加新字段/索引 =====
+            # 包含数据回填语句, 把旧数据补齐到新 schema
             if business_version is None or business_version < BUSINESS_SCHEMA_VERSION:
                 await pg_manager.ensure_business_schema()
+                # 全新库 → 同时创建 LangGraph checkpoint 表
                 if business_version is None:
                     await pg_manager.setup_langgraph_checkpointer()
+                # 迁移完成, 记录版本号 (下次启动读到 business=2 就跳过了)
                 await pg_manager.record_schema_version("business", BUSINESS_SCHEMA_VERSION)
 
+            # ===== 阶段 6: FULL 模式下创建知识库域 =====
             if not lite_mode_enabled() and versions.get("knowledge") is None:
                 await pg_manager.create_knowledge_tables()
                 await pg_manager.ensure_knowledge_schema()
                 await pg_manager.record_schema_version("knowledge", KNOWLEDGE_SCHEMA_VERSION)
 
+            # ===== 阶段 7: 确保配置 + 内置 Skill + 历史数据收敛 =====
             await _converge_database_state(fail_nonterminal_runs=requires_quiescence)
             legacy_config_file = get_legacy_storage_dir() / "config/base.toml"
             if legacy_config_file.is_file() and not legacy_config_file.is_symlink():
@@ -163,6 +194,7 @@ async def main() -> None:
             mark_v071_skills_migrated()
             await asyncio.to_thread(migrate_runtime_storage_identity)
     finally:
+        # 无论成功失败, 都要关闭连接池
         await pg_manager.close()
 
 
