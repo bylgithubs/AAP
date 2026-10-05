@@ -1,11 +1,22 @@
 # =============================================================================
-# 链路 Step 3: agent_request_queue_service —— 请求队列与派发核心
+# 链路阶段 2 + 阶段 4: agent_request_queue_service —— 请求队列与派发核心
 # -----------------------------------------------------------------------------
-# 这是整个消息投递流程的**大脑**。负责：
-#   - 入队决策 (intake_request)：创建 AgentRunRequest + Message，决定请求是 queued/dispatched/rejected
-#   - 队头派发 (_dispatch_locked_head)：创建 AgentRun ORM 记录，把 queued request 变成 dispatched
-#   - 事务提交 + ARQ 投递 (finalize_intake → finalize_dispatch → enqueue_agent_run)
-#   - Run 完成后自动派发下一个 (dispatch_next_request)
+# 【阶段 2: Web API 侧 → ARQ 投递】
+#   run_submission_service.submit_run_command()
+#     → intake_request()           创建 AgentRunRequest + Message，决策 queued/dispatched/rejected
+#     → finalize_intake()           commit 事务
+#         → finalize_dispatch()    dispatched 场景: 先 commit Run 持久化 → 再 enqueue_agent_run 投 ARQ
+#                                     queued/rejected 场景: 直接 commit，不投 ARQ
+#
+# 【阶段 4: Run 完成后自动派发下一个排队请求】
+#   run_worker.process_agent_run() 的 finally 块
+#     → dispatch_next_request()    自管事务，SELECT FOR UPDATE 锁 Conversation
+#                                   队头派发 → 创建新 AgentRun → commit + enqueue_agent_run
+#                                   → 回到【阶段 2】的 enqueue_agent_run，形成 FIFO 串行执行闭环
+#
+# 【后台恢复】
+#   run_worker._worker_startup()
+#     → recover_pending_dispatches()  启动后扫描 pending Run + queued Request，重投 ARQ
 #
 # 队列模型:
 #   每个 (uid, agent_slug, conversation_thread_id) 三元组 = 一个 FIFO 队列
@@ -15,8 +26,15 @@
 #     - reject            → 有活跃 Run 立即拒绝 (不排队)
 #     - steer             → 升级为"引导请求"，当前 Run 结束后**优先**执行 (排在其他 enqueue 请求前面)
 #
-# 上游: run_submission_service.submit_run_command() 调用 intake_request + finalize_intake
-# 下游: agent_run_service.enqueue_agent_run() → ARQ Worker → run_worker.process_agent_run()
+# 完整跨文件链路:
+#   Web API 侧 → intake_request → finalize_dispatch → enqueue_agent_run
+#               → ARQ Redis 队列 【阶段 2 结束】
+#               → run_worker.process_agent_run 【阶段 3 —— run_worker.py 主入口】
+#               → finally 块 → dispatch_next_request 【阶段 4 —— 本文件】
+#               → 回到 ARQ 队列 → 下个 Run 开始 【形成闭环】
+#
+# 上游调用: run_submission_service.submit_run_command()
+# 下游调用: agent_run_service.enqueue_agent_run() → ARQ Worker → run_worker.process_agent_run()
 # =============================================================================
 
 """Agent request queue service.
@@ -815,13 +833,33 @@ async def dispatch_next_request(
     agent_slug: str,
     thread_id: str,
 ) -> str | None:
-    """派发线程队头请求。自管会话，提交后投递 ARQ。
+    """派发线程队头请求（链路阶段 4 —— FIFO 串行执行闭环）。
 
     作用：在某个 Run 完成后，自动派发队列中下一个请求。
-    也供 recover_pending_dispatches 在重启后恢复使用。
+    也供 recover_pending_dispatches 在 Worker 重启后恢复使用。
 
-    与 intake_request 中的 _dispatch_ready_head 不同的是：
-    本函数**自管会话**（不依赖调用方传入 db），因为它是独立的异步任务。
+    为什么需要本函数？
+      串行执行模型下，同一 (uid, agent_slug, thread_id) 三元组同时只能有一个
+      running 的 Run（PG 唯一约束保障）。当前 Run 终态后，必须有人把下一个排队请求
+      取出来变成新的 AgentRun 并投到 ARQ 队列——本函数就是干这个的"接力棒"。
+
+      run_worker.process_agent_run() 的 finally 块调本函数 →
+        本函数 enqueue_agent_run() →
+        回到 ARQ 队列 →
+        下一个 Run 的 process_agent_run() 开始 →
+        执行完 finally 块又调 dispatch_next_request() →
+        ... 如此循环直到队列为空。
+
+    与 intake_request 中的 _dispatch_ready_head 的区别：
+      本函数**自管会话**（不依赖调用方传入 db），因为它是从 process_agent_run 的
+      finally 块中独立被调用的（没有外层事务上下文）。
+
+    执行步骤（自管事务）：
+      Step 1:  SELECT FOR UPDATE 锁 Conversation（同一 thread 的请求必须串行化派发）
+      Step 2:  归属校验（uid + agent_slug 必须匹配）
+      Step 3:  解析 Workdir 绑定（managed 模式需要物化目录）
+      Step 4:  检查活跃 Run（pending 则直接补 ARQ 投递，queued 则正常派发队头）
+      Step 5:  commit 事务 → enqueue_agent_run(run_id) 投 ARQ
 
     参数：
         uid:         用户 ID 字符串。
@@ -833,8 +871,10 @@ async def dispatch_next_request(
 
     --- 代码位置 ---
     调用方：
-      - run_worker.process_agent_run() （Run 成功/失败/取消后）
-      - recover_pending_dispatches()   （启动恢复）
+      - run_worker.process_agent_run()  finally 块（completed 且无 cleanup pending 时调）
+      - recover_pending_dispatches()   （Worker 启动恢复 pending Run 时调）
+    下游：
+      - enqueue_agent_run()             → ARQ Redis 队列
     """
     run_id = None                                                      # 派发结果 run_id
     workdir_path = None                                                # 工作目录路径

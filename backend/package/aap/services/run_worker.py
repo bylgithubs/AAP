@@ -1,29 +1,63 @@
-"""ARQ worker for agent runs.
+"""ARQ Worker 核心模块 —— Run 执行引擎
 
-本模块是 ARQ Worker 的唯一业务入口，负责从 Redis 任务队列中取出由
-agent_request_queue_service.dispatch_next_request() 派发的 AgentRun，
-恢复运行上下文，调用 chat_service 的 LangGraph stream 执行，最终把执行结果
-落库并发布事件流。
+【在 ARQ 消费链路中的角色】
+本模块是 ARQ Worker 的唯一业务入口，属于整条链路的【阶段 1 / 阶段 3 / 阶段 5】：
 
-文件结构概览：
-  - _validate_run_workdir_binding: 执行边界的 Conversation/Workdir 归属校验
-  - TerminalTransition / RunContext / ChunkedEventWriter: Run 执行运行时基础设施
+  阶段 1: WorkerSettings + _worker_startup/_worker_shutdown —— 进程生命周期管理
+  阶段 3: process_agent_run —— 主消费循环（从 ARQ Redis 队列取任务 → 执行 LangGraph → 落库 + 事件流）
+  阶段 5: _reconcile_agent_run_leases_forever —— 后台自治协程（收敛过期 lease + 恢复 pending dispatch）
+
+完整链路（跨文件）：
+  Web API 侧 → agent_request_queue_service.intake_request → finalize_dispatch
+              → agent_run_service.enqueue_agent_run
+              → ARQ Redis 队列 【阶段 2 结束】
+              → run_worker.process_agent_run 【阶段 3 开始 —— 本模块主入口】
+              → 执行结束 finally 块 → agent_request_queue_service.dispatch_next_request 【阶段 4】
+              → 回到 ARQ 队列 → 下个 Run 的 process_agent_run
+
+文件结构概览（按链路顺序排列）：
+  --- 基础设施层 ---
+  - RetryableRunError / RuntimeCleanupPendingError / NonRetryableRunError: 异常分类
+  - RunContext: 三层取消监控（Redis Pub/Sub + PG 兜底 + 心跳续租）
+  - ChunkedEventWriter: loading 事件批量缓冲 + 节流 flush
+  - TerminalTransition: 终态转换结果封装
+
+  --- 状态机层（CAS lease 保障并发安全）---
+  - mark_run_running:   queued → running（CAS 抢占 lease，入场券）
+  - renew_run_lease:    心跳续租（每 30s 调一次，防 Worker 崩溃后被抢占）
+  - release_run_lease_for_retry: 可重试异常时释放 lease 让 ARQ 重试
+  - mark_run_terminal:  统一终态转换（CAS + 后代 subagent 收敛）
+
+  --- Runtime 管理层 ---
+  - _validate_run_workdir_binding: Conversation → Workdir 归属校验（安全闸门）
+  - persist_run_manifest: write-once 固化运行清单（重试复用，保证可复现）
   - _release_runtime_if_idle / _require_runtime_cleanup: sandbox runtime 串行回收
-  - mark_run_running / mark_run_terminal / renew_run_lease: Run 生命周期状态机
-  - reconcile_expired_run_leases / reconcile_pending_runtime_cleanups: 后台收敛任务
-  - process_agent_run: 【主入口】ARQ job handler，见下方详细流程注释
-  - WorkerSettings: ARQ Worker 配置（max_tries=2, job_timeout=1h, startup/shutdown）
+
+  --- 执行层 ---
+  - _consume_stream_with_cancel: 可取消的 async generator 消费（asyncio.wait + FIRST_COMPLETED）
+  - process_agent_run: 【★ 主入口】ARQ job handler（11 步执行流程，见函数 docstring）
+
+  --- 后台自治层 ---
+  - reconcile_expired_run_leases:  扫描过期 lease，收回 queued 让别的 Worker 重试
+  - reconcile_pending_runtime_cleanups: 清理标记了 cleanup pending 但上一轮失败的 Run
+  - _reconcile_agent_run_leases_forever:  永不停歇的周期收敛协程（30s 一轮）
+
+  --- Worker 配置 ---
+  - WorkerSettings:  ARQ 配置类（functions=[process_agent_run], max_tries=2, job_timeout=1h）
+  - _worker_startup: 启动钩子（初始化连接池 + schema 校验 + 启动时 reconcile + 启动后台协程）
+  - _worker_shutdown: 关闭钩子（cancel 后台协程 + 关闭 Redis/PG 连接池）
 
 调用入口：
-  - server/worker_main.py 导入 WorkerSettings，ARQ 根据该配置启动 worker。
-  - 每个由 dispatch_next_request() 写入 ARQ 队列的任务都会调用
-    process_agent_run(ctx, run_id)。
+  - server/worker_main.py 导入 WorkerSettings，ARQ 框架自动启动 Worker。
+  - agent_run_service.enqueue_agent_run() → ARQ Redis 队列 → 回调 process_agent_run(ctx, run_id)
+  - agent_request_queue_service.dispatch_next_request() → 同上
 
-下游调用（进入 process_agent_run 后）：
-  1. chat_service.stream_agent_chat() 或 stream_agent_resume() —— LangGraph 执行
-  2. run_queue_service.append_run_stream_event() —— 事件流发布
-  3. agent_run_repository —— 状态持久化
-  4. sandbox.provider.release() —— runtime 清理
+下游调用（process_agent_run 执行期间）：
+  1. chat_service.stream_agent_chat() / stream_agent_resume() —— LangGraph 流式执行
+  2. run_queue_service.append_run_stream_event() —— Redis Stream 事件流（前端 EventSource 拉取）
+  3. AgentRunRepository —— Run 状态持久化（mark_running / set_terminal_status）
+  4. sandbox.provider.release() —— sandbox runtime 清理
+  5. agent_request_queue_service.dispatch_next_request() —— 终态后派发同线程下一个排队请求
 """
 
 from __future__ import annotations
@@ -1231,27 +1265,51 @@ async def _consume_stream_with_cancel(agen, run_ctx: RunContext):
 
 
 # =============================================================================
-# 链路 Step 5: process_agent_run —— ARQ Worker 执行 AgentRun 的主入口
+# 链路阶段 3: process_agent_run —— ARQ Worker 消费 Run 的主入口
 # -----------------------------------------------------------------------------
-# 上游: enqueue_agent_run() → ARQ Worker 收到 job → 回调本函数
-# 下游: chat_service.stream_agent_chat() 或 stream_agent_resume()
-#        → LangGraph 流式执行 → 每个 chunk 通过 append_run_stream_event 写入 Redis Stream
+# 完整跨文件链路:
+#   【阶段 2 结束】agent_run_service.enqueue_agent_run(run_id)
+#                     → arq_pool.enqueue_job("process_agent_run", run_id)
+#                     → 写入 ARQ Redis 队列
+#   【阶段 3 开始】ARQ Worker 收到 job → 回调本函数
 #
-# 执行流程 (12 步, 见下方 docstring):
-#   Step 1-2: 加载 Run + CAS 抢占 lease (防并发重复执行)
-#   Step 3-4: 校验输入 + 固化运行清单
-#   Step 5:   启动取消监控协程 + 心跳协程
-#   Step 6:   发 metadata 事件 (告诉前端模型配置等信息)
-#   Step 7-8: 构造 LangGraph stream → 消费 stream, 逐 chunk 写 Redis Stream
-#   Step 9:   根据 LangGraph 最终状态 (finished/interrupted/error) 终态化 Run
-#   Step 10:  异常处理 (CancelledError / RuntimeCleanupPendingError / 可重试 vs 不可重试)
-#   Step 11:  finally 清理: 关闭 RunContext → runtime 回收 → dispatch 下一个排队请求
+#   上游调用方:
+#     - agent_run_service.enqueue_agent_run()         (finalize_dispatch 投递)
+#     - agent_request_queue_service.dispatch_next_request()  (Run 完成后派发下一个)
 #
-# 关键设计:
-#   - CAS lease: mark_run_running 用 Postgres UPDATE WHERE status='pending' SET status='running'
-#     只有一个 Worker 能成功 (乐观锁), 防止多个 Worker 同时执行同一个 Run
-#   - RuntimeCleanupPendingError: sandbox runtime 还在被上一个 Run 用 → 抛这个让 ARQ 延迟重试
-#   - 心跳 renew_run_lease: 每 60s 续 lease, 防止 Worker 崩溃后 lease 过期 (120s), 被别的 Worker 接手
+#   下游调用:
+#     - chat_service.stream_agent_chat() / stream_agent_resume()  —— LangGraph 流式执行
+#     - run_queue_service.append_run_stream_event()               —— Redis Stream 事件流
+#     - AgentRunRepository                                        —— Run 状态机持久化
+#     - agent_request_queue_service.dispatch_next_request()        —— finally 中派发同线程下一个排队请求 ★
+#
+# 执行流程 (11 步, 见函数 docstring):
+#   Step 1:  加载 Run + 边界检查（已终态/cleanup pending）
+#   Step 2:  mark_run_running CAS 抢占 lease（防并发，入场券）
+#   Step 3:  校验输入 payload / input_message / run_type / user / workdir 归属
+#   Step 4:  persist_run_manifest write-once 固化运行清单
+#   Step 5:  RunContext.start() 启动三层取消监控 + 心跳续租协程
+#   Step 6:  发 metadata 事件到 Redis Stream
+#   Step 7:  根据 run_type 选择 stream_agent_chat / stream_agent_resume 构造 LangGraph stream
+#   Step 8:  _consume_stream_with_cancel 消费 stream，逐 chunk 写 Redis Stream
+#   Step 9:  终态分支处理（finished → completed / error → failed / interrupted → interrupted/cancelled）
+#   Step 10: 异常处理（CancelledError 区分用户取消 vs 基础设施中断 / RuntimeCleanupPendingError 透传 / Exception 分可重试 vs 不可重试）
+#   Step 11: finally 清理（run_ctx.close → 收敛后代 Run → 清 cancel signal → dispatch 下一个排队请求）
+#
+# 核心设计要点:
+#   - CAS lease:   mark_run_running 用 PG UPDATE WHERE status='pending' 做乐观锁，
+#                  只有一个 Worker 能成功抢占，防止并发重复执行。120s 租期 + 30s 心跳续租
+#                  确保僵尸 Worker 会被快速识别并抢占。
+#   - 可取消迭代:   _consume_stream_with_cancel 用 asyncio.wait({next_task, cancel_task}, FIRST_COMPLETED)
+#                  手动实现可取消的 async for（标准 async for 无法中途注入 CancelledError）。
+#   - RuntimeCleanupPendingError: sandbox runtime 仍被上一个 Run 占用时抛 RetryJob 子类，
+#                  让 ARQ 延迟重试（预期下次 attempt 或 reconcile_pending_runtime_cleanups 后就绪）。
+#   - Write-once Manifest: Run 第一次执行时固化 agent 配置 + 模型规格 + skill runtime 快照，
+#                  后续重试复用同一份 manifest，保证运行环境可复现。重试前校验 manifest 指纹一致。
+#   - 串行执行模型: 每个 (uid, agent_slug, thread_id) = 一个 FIFO 队列，PG 唯一约束保证同一时刻
+#                  只有一个 running Run。本函数 finally 块的 dispatch_next_request 自动派发下一个排队请求。
+#   - 事件流 Best-Effort: Run 状态（PG）是 authoritative source of truth，Redis 事件流是 best-effort。
+#                  Redis 异常绝不回滚 PG 状态更新——保证终态收敛不因 Redis 故障卡住。
 # =============================================================================
 async def process_agent_run(ctx, run_id: str):
     """执行队列中的 AgentRun，并只从 run 列和输入消息恢复运行参数。
@@ -1909,14 +1967,29 @@ async def _load_input_message(message_id: int | None) -> Message | None:
 
 
 async def _reconcile_agent_run_leases_forever() -> None:
-    """周期收敛失去 heartbeat 的 Run；多个 worker 并发执行仍由行锁保证单赢家。
+    """周期收敛失去 heartbeat 的 Run（链路阶段 5 —— 后台自治协程）。
 
-    这是一个后台协程，worker 启动后在 ctx 中挂起，永不退出（除非被 cancel）。
-    每 RUN_RECONCILIATION_SECONDS（默认 30s）执行一轮清理：
-      1. reconcile_expired_run_leases —— 把 lease 过期的 RUNNING Run 收回到 QUEUED 让别的 worker 重试
-      2. reconcile_pending_runtime_cleanups —— 清理标记了 runtime_cleanup_pending 但上一轮失败的 Run
-      3. recover_pending_dispatches —— 恢复 dispatch 时崩溃的 pending 状态 Run
-      4. _publish_reconciliation_health —— 在 Redis 上心跳（让运维能监控 worker 健康）
+    这是整条链路的"自愈保险"——Worker 启动时由 _worker_startup 创建并挂在 ctx 中，
+    永不退出（除非 shutdown 时被 cancel）。多个 Worker 并发执行也安全：每轮清理
+    都通过 AgentRunRepository 的行锁 + CAS 保证单赢家。
+
+    为什么需要自治协程？
+      1. CAS lease 模型下，Worker 崩溃后 lease 会过期，但需要有人把过期的 RUNNING Run
+         重新回退到 QUEUED 让别的 Worker 接手——这就是 reconcile_expired_run_leases。
+      2. Runtime 清理可能因异常失败，留下 runtime_cleanup_pending 的僵尸 Run——
+         reconcile_pending_runtime_cleanups 负责清理它们。
+      3. Worker 可能在 finalize_dispatch 的 db.commit() 之后、enqueue_agent_run() 之前
+         崩溃——PostgreSQL 里有 status=pending 的 Run 但 ARQ 没收到。
+         recover_pending_dispatches 扫描这些 pending Run，再次投递 ARQ。
+
+    每 RUN_RECONCILIATION_SECONDS（默认 30s）执行一轮四步清理：
+      Step 1: reconcile_expired_run_leases      —— 把 lease 过期的 RUNNING Run 收回 QUEUED
+      Step 2: reconcile_pending_runtime_cleanups —— 清理标记了 cleanup pending 但上一轮失败的 Run
+      Step 3: recover_pending_dispatches        —— 恢复 dispatch 时崩溃的 pending 状态 Run
+      Step 4: _publish_reconciliation_health    —— Redis 心跳（运维监控 worker 是否在正常自愈）
+
+    调用入口：_worker_startup() 通过 asyncio.create_task() 启动
+    关闭钩子：_worker_shutdown() cancel 本协程
     """
     while True:  # 永不停歇
         await asyncio.sleep(RUN_RECONCILIATION_SECONDS)  # 等待下一轮
@@ -2018,18 +2091,23 @@ async def _worker_shutdown(ctx):
 
 
 class WorkerSettings:
-    """ARQ Worker 配置类。
+    """ARQ Worker 配置类（链路阶段 1 —— Worker 进程生命周期）。
 
-    这是 ARQ 的配置入口——ARQ 在启动时会从此类读取所有 worker 配置。
-    当前文件中有 `from aap.services.run_worker import WorkerSettings`（worker_main.py），
-    ARQ 会自动发现并使用此类。
+    这是 ARQ 的配置入口——ARQ 在启动时从此类读取所有 worker 配置。
+    server/worker_main.py 的 `from aap.services.run_worker import WorkerSettings`
+    让 ARQ 框架自动发现并使用此类。
+
+    在整条 ARQ 消费链路中，本类的角色是"装配线"：将业务函数（process_agent_run）、
+    生命周期钩子（startup/shutdown）、重试策略、超时策略等全部交给 ARQ 框架托管。
 
     关键字段：
-      functions: [process_agent_run] —— 唯一的 job handler
-      max_tries: 2 —— 每个 job 最多重试 2 次（attempt 1 + retry 1 = 2）
-      retry_jobs: True —— ARQ 遇到 RetryJob 异常时自动重试
-      job_timeout: 3600 —— 单 job 最长执行时间 1 小时（覆盖超长 agent 场景）
-      health_check_interval: 从 WORKER_HEALTH_INTERVAL_SECONDS 读
+      functions: [process_agent_run]     —— 唯一的 job handler，所有 enqueue_job("process_agent_run", run_id) 最终回调此函数
+      max_tries: 2                        —— 每个 job 最多 2 次尝试（首次 attempt=1 + 重试 attempt=2）
+      retry_jobs: True                    —— ARQ 遇到 RetryJob 子类（RetryableRunError / RuntimeCleanupPendingError）时自动重试
+      job_timeout: 3600                   —— 单 job 最长执行时间 1 小时（覆盖超长 agent 场景），可通过 AAP_JOB_TIMEOUT_SECONDS 覆盖
+      on_startup: _worker_startup         —— 启动钩子：初始化 PG/Redis 连接池 + schema 校验 + 启动时 reconcile + 启动后台协程
+      on_shutdown: _worker_shutdown       —— 关闭钩子：cancel 后台 reconcile 协程 + 关闭 Redis/PG 连接池
+      redis_settings: get_arq_redis_settings() —— ARQ 连接 Redis 的配置
     """
     functions = [process_agent_run]  # 唯一的 job handler（dispatch_next_request 只 enqueue 这一种）
     max_tries = 2  # ARQ 重试次数（attempt 计入 max_tries，所以 2 = 首次 + 1 次重试）

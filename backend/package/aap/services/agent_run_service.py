@@ -973,34 +973,59 @@ async def prepare_agent_run_creation_scope(
 
 
 # =============================================================================
-# 链路 Step 4: enqueue_agent_run —— 把 Run 投递到 ARQ Worker 队列
+# 链路阶段 2 → 阶段 3 转折点: enqueue_agent_run —— 把 Run 投递到 ARQ Worker 队列
 # -----------------------------------------------------------------------------
-# 上游调用方 (均在事务 commit **之后** 调用，保证 Run 已持久化到 PostgreSQL):
-#   - finalize_dispatch()             ← intake 派发成功后的 ARQ 投递
-#   - dispatch_next_request()         ← Run 完成后派发下一个排队请求
-#   - recover_pending_dispatches()    ← 服务重启后恢复未派发的 queued Run
-#   - SubagentRunService.start()      ← subagent 启动子代理 Run
+# 上游调用方（均在事务 commit 之后调用，保证 Run 已持久化到 PostgreSQL）：
+#   - agent_request_queue_service.finalize_dispatch()        ← Web API 侧 dispatched 场景
+#   - agent_request_queue_service.dispatch_next_request()    ← 阶段 4：Run 完成后派发下一个排队请求
+#   - agent_request_queue_service.recover_pending_dispatches() ← Worker 重启恢复 pending Run
+#   - SubagentRunService.start()                              ← subagent 启动子代理 Run
 #
 # 幂等保障: job_id 固定为 f"run:{run_id}"，ARQ 内部用 job_id 做去重，
 #          同一个 job_id 重复 enqueue 会被静默忽略（不会重复执行）。
 #
-# 下游: ARQ Worker 收到后 → run_worker.process_agent_run(ctx, run_id)
+# 下游: ARQ Worker 收到 job → run_worker.process_agent_run(ctx, run_id)  ← 阶段 3 主入口
 # =============================================================================
 async def enqueue_agent_run(run_id: str) -> None:
-    """把已持久化的 Run 投递到 ARQ 后台 Worker 队列。
+    """把已持久化的 Run 投递到 ARQ 后台 Worker 队列（链路阶段 2 → 阶段 3 转折点）。
 
-    Run 状态此时还是 "queued"，Worker 收到后会先 mark_run_running 抢占 lease 再执行。
-    job_id 固定为 f"run:{run_id}"——ARQ 会用 job_id 做幂等：同一个 job_id 重复 enqueue 会被忽略。
+    这是整条 ARQ 消费链路的**分界点**——调用本函数之前一切发生在 Web API 进程中
+    （PostgreSQL 事务），调用之后控制权交给 ARQ Worker 进程（Redis 任务队列）。
+
+    为什么必须 "先 commit 再 enqueue"？
+      finalize_dispatch 严格保证 db.commit() 在 enqueue_agent_run() 之前：
+      如果反过来（先 enqueue 后 commit），ARQ Worker 可能在 PostgreSQL 还没写入时就收到
+      job → run_worker.process_agent_run() → _get_run(run_id) 返回 None → Run 丢失。
+      这个顺序在 finalize_dispatch() 中有显式注释保障。
+
+    幂等保障:
+      job_id 固定为 f"run:{run_id}"——ARQ 框架内部用它做幂等：同一个 job_id 重复 enqueue_job
+      会被静默忽略。以下场景可能导致重复 enqueue，但不会出问题：
+        - recover_pending_dispatches 重启恢复时的重复投递
+        - dispatch_next_request 的并发调用（同一 thread 有 PG 锁串行化，极端情况下也安全）
+
+    Run 状态此时还是 "queued"，Worker 收到后会先 mark_run_running() CAS 抢占 lease 再执行。
+
+    完整跨文件链路定位:
+      Web API 侧:
+        run_submission_service → agent_request_queue_service.finalize_dispatch
+          → db.commit()  ★ Run 必须先持久化
+          → enqueue_agent_run(run_id)  ★ 本函数：写入 ARQ Redis 队列
+      ARQ Worker 侧（run_worker.py）:
+        ARQ Worker 收到 job → 回调 process_agent_run(ctx, run_id)
+          → mark_run_running() CAS 抢占 lease
+          → LangGraph 执行
+          → dispatch_next_request()  ★ 阶段 4：派发同线程下一个排队请求
 
     调用入口：
-      - finalize_dispatch (agent_request_queue_service.py)
-      - dispatch_next_request (agent_request_queue_service.py)
-      - recover_pending_dispatches (agent_request_queue_service.py)
-      - SubagentRunService.start (subagent_run_service.py)
+      - agent_request_queue_service.finalize_dispatch()    （Web API 侧 dispatched 场景）
+      - agent_request_queue_service.dispatch_next_request() （阶段 4：Run 完成后派发队头）
+      - agent_request_queue_service.recover_pending_dispatches() （Worker 重启恢复）
+      - SubagentRunService.start()                          （subagent 创建 Run）
     """
-    queue = await get_arq_pool()                                       # 获取 ARQ 连接池 (基于 Redis 的任务队列)
-    # enqueue_job 把任务序列化后写入 Redis 列表, ARQ Worker 监听并消费
-    # job_id=f"run:{run_id}" 确保同一个 Run 不会被 Worker 重复处理
+    queue = await get_arq_pool()                                       # 获取 ARQ 专用 Redis 连接池（全局单例）
+    # enqueue_job 把任务序列化后写入 Redis 列表，ARQ Worker 监听并消费
+    # job_id=f"run:{run_id}" 保证同一个 Run 不会被 Worker 重复处理（ARQ 内部幂等）
     await queue.enqueue_job("process_agent_run", run_id, _job_id=f"run:{run_id}")
 
 
