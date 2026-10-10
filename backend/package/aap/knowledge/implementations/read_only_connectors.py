@@ -6,17 +6,30 @@ from aap.knowledge.base import KnowledgeBase
 class ReadOnlyConnectors(KnowledgeBase):
     """只读外部检索连接器基类。
 
-    这类知识库只负责保存连接参数和执行 Query，不承载文档上传、解析、索引和文件预览能力。
+    这是 Milvus executor 的"阉割版"。核心区别：
+      - Milvus：有完整的 上传 → 解析 → 索引 → 查询 四步流水线
+      - 只读连接器：只保留 查询 这一步，所有写操作直接抛 ValueError
+
+    适用场景：Dify 外部知识库连接器、Notion 外部知识库连接器。
+    不创建任何本地存储（不建 Milvus Collection、不写 MinIO 文件、不写 chunks 表），
+    只在 PostgreSQL 里存一份外部连接配置（API key、endpoint 等）。
+
+    所有覆写的写方法都是 raise self._readonly_error()，
+    只有子类（DifyKB / NotionKB）需要覆写 aquery() 去调外部 API。
     """
 
+    # Milvus=True, 这里=False —— 外部连接器不需要本地 embedding 模型
     requires_embedding_model = False
+    # Milvus=True, 这里=False —— 不支持上传 / 解析 / 索引
     supports_documents = False
     apply_chunk_defaults = False
 
     @staticmethod
     def _readonly_error() -> ValueError:
+        # 统一的只读错误消息，所有写方法都抛这个
         return ValueError("只读检索连接器不支持该操作")
 
+    # ---- 底层实例：什么都不创建（不建 Milvus Collection、不连外部服务）----
     async def _create_kb_instance(self, kb_id: str, embedding_model_spec: str | None) -> Any:
         del kb_id, embedding_model_spec
         return None
@@ -25,7 +38,9 @@ class ReadOnlyConnectors(KnowledgeBase):
         del instance
         return None
 
-    async def add_file_record(
+    # ---- 所有写操作：直接抛只读错误 ----
+
+    async def add_file_record(   # 上传阶段 → 不支持
         self,
         kb_id: str,
         item: str,
@@ -37,7 +52,7 @@ class ReadOnlyConnectors(KnowledgeBase):
         del kb_id, item, params, operator_id, additional_params
         raise self._readonly_error()
 
-    async def parse_file(
+    async def parse_file(        # 解析阶段 → 不支持
         self,
         kb_id: str,
         file_id: str,

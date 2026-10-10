@@ -3,18 +3,26 @@ from aap.utils import logger
 
 
 class KnowledgeBaseFactory:
-    """知识库工厂类，负责创建不同类型的知识库实例"""
+    """知识库工厂类，负责创建不同类型的知识库实例。
 
-    # 注册的知识库类型映射 {kb_type: kb_class}
+    原理：每个 executor 类都有一个类属性 kb_type（字符串），
+    register() 把 {kb_type: 类} 存进 _kb_types 字典，
+    create() 按 kb_type 取出类并实例化。
+    """
+
+    # 注册表：{"milvus": MilvusKB, "dify": DifyKB, "notion": NotionKB}
     _kb_types: dict[str, type[KnowledgeBase]] = {}
 
     @classmethod
     def register(cls, kb_class: type[KnowledgeBase]):
         """
-        注册知识库类型
+        注册知识库类型。
+
+        校验：必须是 KnowledgeBase 的子类，必须定义了 kb_type 类属性。
+        注册时机：程序启动时 runtime.py 会调用。
 
         Args:
-            kb_class: 知识库类
+            kb_class: 知识库类（必须有 kb_type 类属性）
         """
         if not issubclass(kb_class, KnowledgeBase):
             raise ValueError("Knowledge base class must inherit from KnowledgeBase")
@@ -22,23 +30,25 @@ class KnowledgeBaseFactory:
             raise ValueError("Knowledge base class must define kb_type")
 
         cls._kb_types[kb_class.kb_type] = kb_class
-        # logger.info(f"Registered knowledge base type: {kb_class.kb_type}")
 
     @classmethod
     def create(cls, kb_type: str, work_dir: str, **kwargs) -> KnowledgeBase:
         """
-        创建知识库实例
+        按 kb_type 字符串查找类 → 实例化。
+
+        这是一个极其简单的"字典查找 + 实例化"工厂。
+        Manager 调 _get_or_create_kb_instance() 时最终会走到这里。
 
         Args:
-            kb_type: 知识库类型
-            work_dir: 工作目录
+            kb_type: 知识库类型字符串（如 "milvus" / "dify" / "notion"）
+            work_dir: 工作目录（每种类型的数据目录）
             **kwargs: 其他初始化参数
 
         Returns:
-            知识库实例
+            知识库 executor 实例
 
         Raises:
-            KBNotFoundError: 未知的知识库类型
+            KBNotFoundError: 未知的知识库类型（未注册过）
         """
         if kb_type not in cls._kb_types:
             available_types = list(cls._kb_types.keys())
@@ -47,7 +57,7 @@ class KnowledgeBaseFactory:
         kb_class = cls._kb_types[kb_type]
 
         try:
-            # 创建实例
+            # 实例化——构造函数里只做属性初始化，不连接任何底层存储
             instance = kb_class(work_dir, **kwargs)
             logger.info(f"Created {kb_type} knowledge base instance at {work_dir}")
             return instance

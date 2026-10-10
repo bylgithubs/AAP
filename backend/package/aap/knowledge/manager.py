@@ -34,33 +34,39 @@ KB_FILE_SEARCH_SCAN_LIMIT = 5000
 
 
 class KnowledgeBaseManager:
-    """
-    知识库管理器
+    """知识库管理器——整个知识库的"大脑"和统一入口。
 
-    统一管理多种知识库执行器；业务事实来自 PostgreSQL，Redis 仅缓存最小运行配置。
+    核心职责：
+      1. 维护 {kb_type: executor_instance} 映射（self.kb_instances 字典）
+         注意：是按类型缓存，不是按 KB——同一类型的所有知识库共用同一个 executor 实例。
+      2. 所有外部请求先 get_kb_config(kb_id) → 拿到 kb_type
+         → _get_or_create_kb_instance(kb_type) → 路由到正确的 executor。
+      3. Redis 缓存最小运行配置，未命中回源 PostgreSQL（PG 是唯一的权威事实源）。
+      4. 统一权限校验：check_accessible()、get_databases_by_user()。
+      5. 统一统计刷新：_run_with_stats_refresh() 确保文件操作后更新聚合数字。
     """
 
     def __init__(self, work_dir: str):
         """
-        初始化知识库管理器
+        初始化知识库管理器。
 
         Args:
-            work_dir: 工作目录
+            work_dir: 工作目录（每种类型一个子目录）
         """
         self.work_dir = work_dir
         os.makedirs(work_dir, exist_ok=True)
 
-        # 知识库实例缓存 {kb_type: kb_instance}
+        # executor 池：{"milvus": MilvusKB实例, "dify": DifyKB实例, "notion": NotionKB实例}
+        # 注意：同一类型的所有知识库共用同一个 executor 实例
         self.kb_instances: dict[str, KnowledgeBase] = {}
 
     async def initialize(self):
-        """异步初始化"""
-        # 初始化已使用的知识库类型执行器；配置在每次操作时按需读取。
+        """程序启动时调用，扫一遍 PG 里已存在的 KB 类型，为每种类型预创建 executor。"""
         await self._initialize_existing_kbs()
         logger.info("KnowledgeBaseManager initialized")
 
     async def _initialize_existing_kbs(self):
-        """初始化已存在的知识库实例"""
+        """扫描 PostgreSQL knowledge_bases 表，收集已使用的 kb_type，为每种类型预创建 executor。"""
         from aap.repositories.knowledge_base_repository import KnowledgeBaseRepository
 
         kb_repo = KnowledgeBaseRepository()
@@ -78,7 +84,7 @@ class KnowledgeBaseManager:
 
         logger.info(f"[InitializeKB] 发现 {len(kb_types_in_use)} 种知识库类型: {kb_types_in_use}")
 
-        # 为每种使用中的知识库类型创建共享执行器。
+        # 为每种使用中的知识库类型创建共享执行器（懒加载单例模式）
         failures = [f"{kb_type}:unsupported" for kb_type in unsupported_types]
         for kb_type in kb_types_in_use:
             if not KnowledgeBaseFactory.is_type_supported(kb_type):
@@ -97,19 +103,15 @@ class KnowledgeBaseManager:
             raise RuntimeError(f"Used knowledge backends failed to initialize: {', '.join(sorted(failures))}")
 
     def _get_or_create_kb_instance(self, kb_type: str) -> KnowledgeBase:
-        """
-        获取或创建知识库实例
+        """按 kb_type 懒加载 executor 单例。
 
-        Args:
-            kb_type: 知识库类型
-
-        Returns:
-            知识库实例
+        self.kb_instances 是 {kb_type: executor}，不是 {kb_id: executor}！
+        原因：同一类型的所有知识库共用同一个 executor 实例
+        （例如所有 milvus KB 共用一个 MilvusKB 实例，内部按 kb_id 区分底层 Collection）。
         """
         if kb_type in self.kb_instances:
             return self.kb_instances[kb_type]
 
-        # 创建新的知识库实例
         kb_work_dir = os.path.join(self.work_dir, f"{kb_type}_data")
         kb_instance = KnowledgeBaseFactory.create(kb_type, kb_work_dir)
 
@@ -128,13 +130,16 @@ class KnowledgeBaseManager:
         return await kb_instance.rename_folder(kb_id, folder_id, folder_name)
 
     async def get_kb_config(self, kb_id: str) -> KnowledgeBaseConfig:
-        """读取知识库运行配置，Redis 未命中时回源 PostgreSQL。
+        """读取知识库运行配置——所有外部请求的第一步。
 
-        Args:
-            kb_id: 数据库ID
+        缓存策略：
+          1. 先查 Redis（缓存的是"最小运行配置"：kb_type + embedding_model_spec + share_config 等）
+          2. 未命中 → 分布式锁保护回源（防止缓存击穿）
+             等锁期间写请求可能已刷新配置，必须先重新检查缓存
+          3. Redis 故障 → 降级为只读回源 PostgreSQL，不尝试写缓存
 
-        Returns:
-            规范化后的知识库运行配置
+        返回值 KnowledgeBaseConfig 包含：kb_id、kb_type、embedding_model_spec、
+        query_params、additional_params（从 snapshot + executor 规范化）。
 
         Raises:
             KBNotFoundError: 数据库不存在或知识库类型不支持
@@ -144,17 +149,18 @@ class KnowledgeBaseManager:
         snapshot = await get_cached_kb_config(kb_id)
         if snapshot is None:
             try:
+                # 分布式锁保护回源，防止缓存击穿（大量并发请求同时回源 PG）
                 async with kb_config_cache_lock(kb_id):
-                    # 等锁期间写请求可能已刷新配置，必须先重新检查缓存。
+                    # 等锁期间写请求可能已刷新配置，必须先重新检查缓存
                     snapshot = await get_cached_kb_config(kb_id)
                     if snapshot is None:
                         kb = await KnowledgeBaseRepository().get_by_kb_id(kb_id)
                         if kb is None:
                             raise KBNotFoundError(f"Database {kb_id} not found")
-                        await cache_kb_config(kb)
+                        await cache_kb_config(kb)         # 写回 Redis
                         snapshot = serialize_kb_config(kb)
             except (RedisConnectionError, RedisTimeoutError) as exc:
-                # Redis 只是缓存；连接故障时只读回源，不尝试写入可能已恢复的旧缓存。
+                # Redis 只是缓存；连接故障时只读回源，不尝试写入可能已恢复的旧缓存
                 logger.warning(f"Bypass knowledge base cache: kb_id={kb_id}: {exc}")
                 kb = await KnowledgeBaseRepository().get_by_kb_id(kb_id)
                 if kb is None:
@@ -166,6 +172,7 @@ class KnowledgeBaseManager:
         if not KnowledgeBaseFactory.is_type_supported(kb_type):
             raise KBNotFoundError(f"Unsupported knowledge base type: {kb_type}")
 
+        # 路由到正确类型的 executor
         executor = self._get_or_create_kb_instance(kb_type)
         additional_params = executor.normalize_additional_params(snapshot.get("additional_params"))
         additional_params.pop("stats", None)
@@ -178,7 +185,7 @@ class KnowledgeBaseManager:
         )
 
     async def get_kb_executor(self, kb_id: str) -> KnowledgeBase:
-        """获取知识库类型执行器。"""
+        """所有外部接口统一入口：get_kb_config → 拿 kb_type → 路由 executor。"""
         config = await self.get_kb_config(kb_id)
         return self._get_or_create_kb_instance(config.kb_type)
 
@@ -257,7 +264,13 @@ class KnowledgeBaseManager:
         return normalized_stats
 
     async def _run_with_stats_refresh(self, kb_id: str, operation: Awaitable[Any]) -> Any:
-        """执行文件操作并刷新统计，同时保留原始操作异常。"""
+        """所有文件操作都套上这个包装器——操作后统一刷新聚合统计。
+
+        关键设计：
+          - 操作成功 → 执行 → 刷新知识库聚合统计（chunk_count / file_count / pending_parse_count 等）
+          - 操作失败 → 仍然刷新统计（因为可能有部分成功，比如删 chunks 时 PG 成功了 Milvus 失败）
+            → 再抛出原始异常
+        """
         try:
             result = await operation
         except (Exception, asyncio.CancelledError):
@@ -471,22 +484,17 @@ class KnowledgeBaseManager:
         created_by_department_id: int | str | None = None,
         **kwargs,
     ) -> KnowledgeBaseDetail:
-        """
-        创建数据库
+        """创建知识库。
 
-        Args:
-            database_name: 数据库名称
-            description: 数据库描述
-            kb_type: 知识库类型，默认为 milvus
-            embedding_model_spec: 嵌入模型 spec
-            llm_model_spec: LLM 模型 spec
-            share_config: 共享配置
-            created_by: 创建者 uid
-            created_by_department_id: 创建者部门 ID
-            **kwargs: 其他配置参数
-
-        Returns:
-            数据库信息字典
+        流程：
+          1. 校验类型是否被支持 + 名称不重复（database_name_exists 全表扫 PG）
+          2. 规范化 share_config（权限配置必须 version=2）
+          3. 取对应类型的 executor → 校验 embedding_model_spec（只读连接器不需要）
+          4. 生成随机 kb_id（"kb_" + 10 位小写字母数字），循环直到不冲突
+          5. 先写 PostgreSQL knowledge_bases 记录（权威事实！）
+             注意：本方法只写 PG + 建工作目录，Milvus Collection 的创建由 Milvus executor
+             的 _create_kb_instance 在 executor.index_file() 时懒加载完成。
+          6. 返回新建的 KB 详情
         """
         if not KnowledgeBaseFactory.is_type_supported(kb_type):
             available_types = list(KnowledgeBaseFactory.get_available_types().keys())
@@ -508,6 +516,7 @@ class KnowledgeBaseManager:
             raise ValueError("reranker_config 已移除，请在查询参数中使用 reranker_model spec")
         additional_params = kb_instance.normalize_additional_params(additional_params)
 
+        # Milvus 需要 embedding_model_spec，只读连接器不需要
         if kb_instance.requires_embedding_model:
             if not embedding_model_spec:
                 raise ValueError("embedding_model_spec 不能为空")
@@ -523,6 +532,7 @@ class KnowledgeBaseManager:
         from aap.repositories.knowledge_base_repository import KnowledgeBaseRepository
 
         kb_repo = KnowledgeBaseRepository()
+        # 生成随机 kb_id，循环直到不冲突
         alphabet = string.ascii_lowercase + string.digits
         while True:
             kb_id = "kb_" + "".join(secrets.choice(alphabet) for _ in range(10))
@@ -531,6 +541,10 @@ class KnowledgeBaseManager:
 
         query_params = kb_instance.get_default_query_params(kb_id)
         persisted_additional_params = {**additional_params, "stats": self._normalize_database_stats(None)}
+
+        # 写 PostgreSQL（权威事实！）—— 先写 PG 再让 executor 建底层实例
+        # 即使后续 executor._create_kb_instance 失败，PG 记录依然存在
+        # Milvus Collection 的真正创建发生在 executor.index_file() 时（懒加载）
         await kb_repo.create(
             {
                 "kb_id": kb_id,
@@ -569,7 +583,10 @@ class KnowledgeBaseManager:
     async def add_file_record(
         self, kb_id: str, item: str, params: dict | None = None, operator_id: str | None = None
     ) -> dict:
-        """Add file record to metadata"""
+        """上传文件（路由到对应 executor 的 add_file_record）。
+
+        流程：get_kb_config → 路由 executor → executor.add_file_record（Milvus=基类写 PG+MinIO，只读连接器=抛错）→ 刷新统计
+        """
         config = await self.get_kb_config(kb_id)
         executor = self._get_or_create_kb_instance(config.kb_type)
         return await self._run_with_stats_refresh(
@@ -584,7 +601,10 @@ class KnowledgeBaseManager:
         )
 
     async def parse_file(self, kb_id: str, file_id: str, operator_id: str | None = None) -> dict:
-        """Parse file to Markdown"""
+        """解析文件（路由到对应 executor 的 parse_file）。
+
+        流程：get_kb_config → 路由 executor → executor.parse_file（基类抢锁+OCR）→ 刷新统计
+        """
         config = await self.get_kb_config(kb_id)
         executor = self._get_or_create_kb_instance(config.kb_type)
         return await self._run_with_stats_refresh(
@@ -600,7 +620,10 @@ class KnowledgeBaseManager:
     async def index_file(
         self, kb_id: str, file_id: str, operator_id: str | None = None, params: dict | None = None
     ) -> dict:
-        """Index parsed file"""
+        """索引文件（路由到对应 executor 的 index_file）。
+
+        流程：get_kb_config → 路由 executor → executor.index_file（Milvus=抢锁+分块+embedding+双写，只读连接器=抛错）→ 刷新统计
+        """
         config = await self.get_kb_config(kb_id)
         executor = self._get_or_create_kb_instance(config.kb_type)
         return await self._run_with_stats_refresh(

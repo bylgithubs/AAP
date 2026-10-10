@@ -19,13 +19,33 @@ from aap.utils.datetime_utils import utc_isoformat
 
 
 class FileStatus:
-    UPLOADED = "uploaded"
-    PARSING = "parsing"
-    PARSED = "parsed"
-    ERROR_PARSING = "error_parsing"
-    INDEXING = "indexing"
-    INDEXED = "indexed"
-    ERROR_INDEXING = "error_indexing"
+    """文件处理状态机的 6 个核心状态。
+
+    状态机迁移图：
+      uploaded ──parse_file──▶ parsing ──成功──▶ parsed
+         ▲                      │               │
+         │                      │ 失败/取消       │ index_file
+         │                      ▼               │
+         └──缺少 Markdown─── error_parsing      ▼
+                                            indexing
+                                            │  │ ▲
+                                            │  │ └──可以重索引(indexed→indexing)
+                                            │  失败/取消
+                                            ▼
+                                        error_indexing
+
+    关键约束（代码中体现）：
+      - parse_file 允许从 uploaded / error_parsing / 旧遗留 "failed" 抢占
+      - index_file 允许从 parsed / error_indexing / indexed（重索引）/ 旧遗留 "done" 抢占
+      - 两个动作不会同时跑同一个文件——因为 indexed 不在 parse 的允许列表里
+    """
+    UPLOADED = "uploaded"           # 文件已存入 MinIO + PG 有记录
+    PARSING = "parsing"             # 正在解析（OCR → Markdown）
+    PARSED = "parsed"               # 解析完成
+    ERROR_PARSING = "error_parsing" # 解析失败
+    INDEXING = "indexing"           # 正在索引（分块 → embedding → 双写）
+    INDEXED = "indexed"             # 索引完成
+    ERROR_INDEXING = "error_indexing" # 索引失败
 
 
 INDEXED_STATS_STATUSES = {FileStatus.INDEXED, "done"}
@@ -61,21 +81,38 @@ class KBOperationError(KnowledgeBaseException):
 
 
 class KnowledgeBase(ABC):
-    """知识库抽象基类，定义统一接口"""
+    """知识库的"宪法"——所有 executor 必须实现的抽象基类。
 
-    kb_type = ""
+    定义了两种 executor 共用的基类方法 + 各自必须覆写的抽象方法：
+      - Milvus executor：实现完整四步流水线（上传/解析/索引/查询）
+      - 只读连接器（Dify/Notion）：只实现查询，其他写操作抛 ValueError
+
+    子类必须定义的类属性：
+      kb_type             字符串标识，工厂注册用（如 "milvus" / "dify" / "notion"）
+      requires_embedding_model  Milvus=True, 只读连接器=False
+      supports_documents         Milvus=True, 只读连接器=False
+
+    子类必须实现的抽象方法：
+      _create_kb_instance        创建底层实例（Milvus 建 Collection / 只读连接器返回 None）
+      index_file                 Milvus 实现，只读连接器不实现（覆写抛错）
+      aquery                     所有 executor 必须实现，内部逻辑完全不同
+      update_content             重新索引入口
+    """
+
+    # 子类必须定义的类属性
+    kb_type = ""                            # 工厂注册 key
     name = ""
     description = ""
-    requires_embedding_model = True
-    supports_documents = True
+    requires_embedding_model = True         # Milvus=True, 只读连接器=False
+    supports_documents = True               # Milvus=True, 只读连接器=False
     apply_chunk_defaults = True
 
     def __init__(self, work_dir: str):
         """
-        初始化知识库
+        初始化知识库。构造函数只做属性初始化，不连接任何底层存储。
 
         Args:
-            work_dir: 工作目录
+            work_dir: 工作目录（存放运行时文件）
         """
         self.work_dir = work_dir
         os.makedirs(work_dir, exist_ok=True)
@@ -192,24 +229,24 @@ class KnowledgeBase(ABC):
         *,
         additional_params: dict[str, Any],
     ) -> dict:
-        """
-        Add a file record to metadata (Status: UPLOADED)
+        """上传阶段（所有 executor 共用，只读连接器覆写抛错）。
 
-        Args:
-            kb_id: Database ID
-            item: File path or URL
-            params: Parameters
-            operator_id: Operator ID who created the file
+        干了什么：
+          1. prepare_item_metadata() 生成 file_id、hash、size、MinIO 路径等
+          2. 初始状态设为 UPLOADED
+          3. _persist_file_meta() 写入 PostgreSQL 知识库文件表
+          4. 可选：从 MinIO 补查文件 size
 
-        Returns:
-            File metadata record
+        注意：这个方法本身不触发解析、不做 embedding。
+        上传只是"把文件放好 + 建一条档案"。
+        后续的解析和索引可以分开调用，也可以让 Tasker 自动串起来。
         """
         from aap.knowledge.utils.kb_utils import prepare_item_metadata
 
         params = params or {}
         content_type = params.get("content_type", "file")
 
-        # Prepare metadata
+        # 1. 生成元数据：file_id、hash、size、MinIO 路径、content_type 等
         metadata = await prepare_item_metadata(item, content_type, kb_id, params=params)
         file_id = metadata["file_id"]
         metadata["processing_params"] = resolve_processing_params(
@@ -217,7 +254,7 @@ class KnowledgeBase(ABC):
             file_processing_params=metadata.get("processing_params"),
         )
 
-        # Fallback: fetch file size from MinIO if not provided
+        # Fallback：如果元数据里没给 size，从 MinIO 查
         if metadata.get("size") is None and content_type == "file":
             try:
                 from aap.knowledge.utils.kb_utils import is_minio_url, parse_minio_url
@@ -233,12 +270,13 @@ class KnowledgeBase(ABC):
             except Exception as exc:
                 logger.warning(f"Failed to stat file size from MinIO for {item}: {exc}")
 
-        # Initial status
+        # 2. 初始状态！上传完成 → UPLOADED
         metadata["status"] = FileStatus.UPLOADED
         metadata["created_at"] = utc_isoformat()
         if operator_id:
             metadata["created_by"] = operator_id
 
+        # 3. 写 PostgreSQL（权威事实）
         await self._persist_file_meta(file_id, metadata)
 
         return metadata
@@ -251,22 +289,30 @@ class KnowledgeBase(ABC):
         *,
         additional_params: dict[str, Any],
     ) -> dict:
-        """
-        Parse file to Markdown and save to MinIO (Status: PARSING -> PARSED/ERROR_PARSING)
+        """解析阶段：抢占锁 → OCR → 生成 Markdown → 存 MinIO → 更新状态。
 
-        Args:
-            kb_id: Database ID
-            file_id: File ID
-            operator_id: ID of the user performing the operation
+        这是**状态机第一次抢占**的关键步骤。解析器不会盲目开始工作——
+        它先用 PostgreSQL 条件更新抢锁：把该文件的 status 原子地改成 PARSING。
+        抢到的进程才有资格继续；没抢到的直接报错。
 
-        Returns:
-            Updated file metadata
+        流程：
+          1. 抢锁：update_fields_if_status 从 allowed_statuses（UPLOADED / ERROR_PARSING / "failed"）
+             原子地改成 PARSING。只有成功改成 PARSING 的进程能继续。
+          2. 从 PG 记录拿 MinIO 原件路径
+          3. 调 parse_document() 做 OCR / 文档解析 → 生成 Markdown
+          4. Markdown 存 MinIO（parsed bucket）
+          5. PG 文件记录更新 status=PARSED + 写入 markdown_file 路径
+          6. 失败 / 取消 → status=ERROR_PARSING + 存错误信息
+
+        注意：被取消时会 uncancel() 恢复协程，确保状态回写完成。
+        MinIO 上可能留了半成品——没关系，下次重跑会覆盖。
         """
-        # Validate current status - only allow parsing from these states
+        # ---- 第一步：抢占锁 ----
+        # 只有 uploaded / error_parsing / 旧遗留 "failed" 能抢
         allowed_statuses = {
             FileStatus.UPLOADED,
             FileStatus.ERROR_PARSING,
-            "failed",  # Legacy status
+            "failed",  # 旧遗留状态（早期版本没有 ERROR_PARSING，失败时写 "failed"）
         }
 
         from aap.repositories.knowledge_file_repository import KnowledgeFileRepository
@@ -275,6 +321,7 @@ class KnowledgeBase(ABC):
         claim_data = {"status": FileStatus.PARSING, "error_message": None}
         if operator_id:
             claim_data["updated_by"] = operator_id
+        # 原子条件更新！成功改成 PARSING 才返回 record，否则返回 None
         claimed_record = await file_repo.update_fields_if_status(
             kb_id=kb_id,
             file_id=file_id,
@@ -300,33 +347,29 @@ class KnowledgeBase(ABC):
             raise ValueError(message)
 
         try:
+            # ---- 第二步：真正解析 ----
             from aap.services.ocr_service import parse_document
 
-            # Prepare params
             params = resolve_processing_params(
                 kb_additional_params=additional_params,
                 file_processing_params=file_meta.get("processing_params"),
             )
             from aap.storage.minio import get_minio_client
 
+            # 图片 OCR 的 bucket 和前缀
             params["image_bucket"] = get_minio_client().KB_BUCKETS["images"]
             params["image_prefix"] = f"{kb_id}/kb-images"
 
+            # 从 MinIO 下载原件 → OCR / 文档解析 → 生成 Markdown 文本
             markdown_content = await parse_document(
                 source=file_path,
                 params=params,
             )
 
-            # Save Markdown to MinIO
+            # ---- 第三步：Markdown 存 MinIO ----
             markdown_file_path = await self._save_markdown_to_minio(kb_id, file_id, markdown_content)
 
-            # Update metadata
-            file_meta["status"] = FileStatus.PARSED
-            file_meta["markdown_file"] = markdown_file_path
-            file_meta["error"] = None
-            file_meta["updated_at"] = utc_isoformat()
-            if operator_id:
-                file_meta["updated_by"] = operator_id
+            # ---- 第四步：PG 写回状态 PARSED ----
             update_data = {
                 "status": FileStatus.PARSED,
                 "markdown_file": markdown_file_path,
@@ -336,9 +379,13 @@ class KnowledgeBase(ABC):
                 update_data["updated_by"] = operator_id
             await file_repo.update_fields(file_id=file_id, kb_id=kb_id, data=update_data)
 
+            file_meta["status"] = FileStatus.PARSED
+            file_meta["markdown_file"] = markdown_file_path
             return file_meta
 
         except (Exception, asyncio.CancelledError) as e:
+            # ---- 第五步：失败 / 取消 → 标记 ERROR_PARSING ----
+            # 被取消时先 uncancel 恢复协程，确保状态回写能完成
             if isinstance(e, asyncio.CancelledError):
                 current_task = asyncio.current_task()
                 if current_task is not None and current_task.cancelling():
@@ -346,11 +393,6 @@ class KnowledgeBase(ABC):
             error_msg = "File parsing was cancelled" if isinstance(e, asyncio.CancelledError) else str(e)
             logger.error(f"Failed to parse file {file_id}: {error_msg}")
 
-            file_meta["status"] = FileStatus.ERROR_PARSING
-            file_meta["error"] = error_msg
-            file_meta["updated_at"] = utc_isoformat()
-            if operator_id:
-                file_meta["updated_by"] = operator_id
             update_data = {"status": FileStatus.ERROR_PARSING, "error_message": error_msg}
             if operator_id:
                 update_data["updated_by"] = operator_id

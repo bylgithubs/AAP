@@ -47,6 +47,11 @@ _milvus_query_offload_semaphore_refs: dict[
 
 
 def _get_milvus_query_offload_semaphore() -> asyncio.Semaphore:
+    """获取 / 创建 Milvus IO 卸载用的信号量。
+
+    每个 event loop 独立持有一个 Semaphore，weakref 回调自动清理。
+    限制 Milvus 同步 IO 同时最多 MILVUS_QUERY_OFFLOAD_LIMIT 个并发线程。
+    """
     loop = asyncio.get_running_loop()
     loop_id = id(loop)
     entry = _milvus_query_offload_semaphore_refs.get(loop_id)
@@ -68,6 +73,19 @@ def _get_milvus_query_offload_semaphore() -> asyncio.Semaphore:
 
 
 async def _run_milvus_query_io(func, /, *args, **kwargs):
+    """把 Milvus Python SDK 的同步阻塞 IO 安全地丢到线程池里执行。
+
+    为什么要这样做：Milvus Python SDK 所有操作（connect / insert / search）都是同步的，
+    直接在 asyncio 协程里调用会阻塞整个事件循环。
+
+    包装策略：
+      1. Semaphore(8) 限流——防止线程池被 Milvus IO 占满
+      2. asyncio.to_thread() 丢到线程池
+      3. asyncio.shield() 防止协程被取消时线程被中途杀掉（Milvus 操作不可部分回滚）
+      4. done_callback 保证信号量无论成功失败都释放
+
+    所有 Milvus 相关的 insert / search / delete / collection 创建都通过这个函数走。
+    """
     semaphore = _get_milvus_query_offload_semaphore()
     await semaphore.acquire()
     task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
@@ -284,7 +302,21 @@ def _retrieval_config_options() -> list[dict[str, Any]]:
 
 
 class MilvusKB(KnowledgeBase):
-    """基于 Milvus 的生产级向量库"""
+    """基于 Milvus 的生产级向量知识库——最核心、最复杂的 executor。
+
+    职责：上传（基类）、解析（基类）、索引（本类实现）、查询（本类实现）、
+    文件树（基类）、图谱（扩展）。
+
+    存储职责边界：
+      PostgreSQL — 权威事实源（KB 配置、文件元数据、状态、chunk 正文）
+      MinIO       — 大文件仓库（原始文件 + 解析后 Markdown）
+      Milvus      — 向量索引（embedding + BM25 sparse 向量 + chunk 片段冗余）
+      Neo4j       — 可选，知识图谱（实体 + 关系）
+
+    kb_type = "milvus"  —— 工厂注册用的字符串 key
+    requires_embedding_model = True  —— 创建时必须传 embedding_model_spec
+    supports_documents = True        —— 有完整四步流水线
+    """
 
     kb_type = "milvus"
     name = "Milvus"
@@ -292,28 +324,28 @@ class MilvusKB(KnowledgeBase):
 
     def __init__(self, work_dir: str, **kwargs):
         """
-        初始化 Milvus 知识库
+        初始化 Milvus executor。构造函数只做连接配置 + 建立 Milvus 连接，
+        不创建任何 Collection（Collection 在首次需要时懒加载创建）。
 
         Args:
             work_dir: 工作目录
-            **kwargs: 其他配置参数
+            **kwargs: 可选配置（milvus_uri / milvus_token / milvus_db）
         """
         super().__init__(work_dir)
 
         if not MILVUS_AVAILABLE:
             raise ImportError("pymilvus is not installed. Please install it with: pip install pymilvus")
 
-        # Milvus 配置
-        # self.milvus_host = kwargs.get('milvus_host', os.getenv('MILVUS_HOST', 'localhost'))
-        # self.milvus_port = kwargs.get('milvus_port', int(os.getenv('MILVUS_PORT', '19530')))
+        # Milvus 连接配置
         self.milvus_token = kwargs.get("milvus_token", os.getenv("MILVUS_TOKEN") or "")
         self.milvus_uri = kwargs.get("milvus_uri", os.getenv("MILVUS_URI") or "http://localhost:19530")
         self.milvus_db = kwargs.get("milvus_db") or "aap"
 
-        # 连接名称
+        # 每个 MilvusKB 实例用一个 alias（基于 work_dir hash），
+        # 因为同一进程里可能有多个 MilvusKB（不同的 work_dir）
         self.connection_alias = f"milvus_{hashstr(work_dir, 6)}"
 
-        # 存储集合映射 {kb_id: Collection}
+        # Collection 缓存：{kb_id: Collection 对象}，按 kb_id 懒加载
         self.collections: dict[str, Any] = {}
 
         # 初始化连接
@@ -342,12 +374,25 @@ class MilvusKB(KnowledgeBase):
             raise
 
     async def _create_kb_instance(self, kb_id: str, embedding_model_spec: str | None) -> Any:
-        """创建 Milvus 集合"""
+        """创建 Milvus Collection（懒加载，首次 index_file / aquery 时才调）。
+
+        流程：
+          1. 从 model_cache 拿 embedding 模型的维度
+          2. 检查 Milvus 里有没有同名 Collection
+             - 有：检查模型维度是否匹配 + schema 是否支持 BM25（_collection_supports_bm25）
+                   不匹配则 drop 重建
+             - 没有：调 _create_new_collection 新建
+          3. 给 embedding 字段建 IVF_FLAT 索引，给 sparse 字段建 SPARSE_INVERTED_INDEX
+
+        为什么先写 PG 再建 Milvus：PG 记录存在了，这个 KB 就算"存在"了。
+        Milvus Collection 可以随时重建（drop 再建不影响 PG 事实）。
+        """
         logger.info(f"Creating Milvus collection for {kb_id}")
 
         if not embedding_model_spec:
             raise ValueError(f"Embedding model spec not found for database {kb_id}")
 
+        # 1. 从模型缓存拿 embedding 维度（建 Collection 必须知道维度）
         embedding_info = model_cache.get_model_info(embedding_model_spec)
         if not embedding_info or embedding_info.model_type != "embedding":
             raise ValueError(f"Unsupported embedding model: {embedding_model_spec}")
@@ -355,15 +400,16 @@ class MilvusKB(KnowledgeBase):
         collection_name = kb_id
 
         try:
-            # 检查集合是否存在
+            # 2. 检查 Milvus 里有没有同名 Collection
             if utility.has_collection(collection_name, using=self.connection_alias):
                 collection = Collection(name=collection_name, using=self.connection_alias)
 
-                # 检查嵌入模型是否匹配
+                # 已有 Collection —— 检查模型维度是否匹配
                 description = collection.description
                 expected_model = embedding_info.model_id
 
                 if expected_model not in description:
+                    # 模型换了 → drop 重建（Collection 里的向量是按模型维度编码的，维度变了必须全量重建）
                     logger.warning(
                         f"Collection {collection_name} model mismatch: "
                         f"expected='{expected_model}', found_in_description='{description}'"
@@ -371,6 +417,7 @@ class MilvusKB(KnowledgeBase):
                     utility.drop_collection(collection_name, using=self.connection_alias)
                     return self._create_new_collection(collection_name, embedding_info, kb_id)
 
+                # 检查 schema 是否支持 BM25（老 Collection 可能没有 content_bm25 function）
                 if not self._collection_supports_bm25(collection):
                     logger.warning(f"Collection {collection_name} schema does not support BM25, recreating")
                     utility.drop_collection(collection_name, using=self.connection_alias)
@@ -379,6 +426,7 @@ class MilvusKB(KnowledgeBase):
                 logger.info(f"Retrieved existing collection: {collection_name}")
                 return collection
             else:
+                # 3. 没有 → 新建
                 logger.info(f"Collection {collection_name} not found, creating new one")
                 return self._create_new_collection(collection_name, embedding_info, kb_id)
 
@@ -391,11 +439,21 @@ class MilvusKB(KnowledgeBase):
             raise
 
     def _create_new_collection(self, collection_name: str, embedding_info: Any, kb_id: str) -> Collection:
-        """创建新的 Milvus 集合"""
+        """新建 Milvus Collection——Schema 定义在这里。
+
+        核心字段：
+          id              VARCHAR(100)  PK  = chunk_id
+          content         VARCHAR(65535)  chunk 正文，开启 BM25 analyzer
+          content_sparse  SPARSE_FLOAT_VECTOR  BM25 function 自动产出，用于关键词/混合检索
+          embedding       FLOAT_VECTOR       向量（维度取决于 embedding_model_spec）
+          chunk_id        VARCHAR(100)       冗余（方便查询）
+          file_id         VARCHAR(100)       所属文件（查询时按文件过滤）
+          chunk_index     INT64              在文件中的位置
+        """
         embedding_dim = embedding_info.dimension or 1024
         model_name = embedding_info.model_id
 
-        # 定义集合Schema
+        # 定义 Collection Schema（字段 + BM25 function）
         fields = [
             FieldSchema(name="id", dtype=DataType.VARCHAR, max_length=100, is_primary=True),
             FieldSchema(
@@ -411,6 +469,8 @@ class MilvusKB(KnowledgeBase):
             FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=embedding_dim),
             FieldSchema(name=CONTENT_SPARSE_FIELD, dtype=DataType.SPARSE_FLOAT_VECTOR),
         ]
+        # BM25 function：input=content（chunk 正文）→ output=content_sparse（BM25 打分向量）
+        # 不需要我们手动计算——Milvus 自动在写入时根据 content 生成 BM25 sparse 向量
         bm25_function = Function(
             name="content_bm25",
             input_field_names=["content"],
@@ -424,12 +484,14 @@ class MilvusKB(KnowledgeBase):
             functions=[bm25_function],
         )
 
-        # 创建集合
+        # 创建 Collection
         collection = Collection(name=collection_name, schema=schema, using=self.connection_alias)
 
-        # 创建索引
+        # 为 embedding 字段建向量索引（IVF_FLAT，nlist=1024）
         index_params = {"metric_type": VECTOR_METRIC_TYPE, "index_type": "IVF_FLAT", "params": {"nlist": 1024}}
         collection.create_index("embedding", index_params)
+
+        # 为 content_sparse 建 BM25 索引（SPARSE_INVERTED_INDEX）
         sparse_index_params = {
             "metric_type": "BM25",
             "index_type": "SPARSE_INVERTED_INDEX",
@@ -659,19 +721,20 @@ class MilvusKB(KnowledgeBase):
         embedding_model_spec: str | None,
         additional_params: dict[str, Any],
     ) -> dict:
-        """
-        Index parsed file (Status: INDEXING -> INDEXED/ERROR_INDEXING)
+        """索引阶段的核心（Milvus 独有，只读连接器覆写为抛错）。
 
-        Args:
-            kb_id: Database ID
-            file_id: File ID
-            operator_id: ID of the user performing the operation
-            params: Override processing params to apply during indexing (merged on top of stored params)
-
-        Returns:
-            Updated file metadata
+        完整流程：
+          1. 懒加载 Collection（首次 index_file 时调 _create_kb_instance 建 Milvus Collection）
+          2. 抢锁（允许从 parsed / error_indexing / indexed（重索引）/ 旧遗留 "done" 抢占）
+             indexed 状态能重新进来——支持"重新索引"功能
+          3. 从 MinIO 读 Markdown
+          4. 分块（_split_text_into_chunks → RAGFlow 风格分块器）
+          5. delete_file_chunks_only() 删旧 chunks（PG + Milvus 双删，支持重新索引）
+          6. embedding 批量编码 + 双写 PG + Milvus（_embed_and_store_chunks）
+          7. PG 文件记录更新 status=indexed + chunk_count + token_count
+          8. 失败 → status=error_indexing + 存错误信息
         """
-        # Get/Create collection
+        # 1. 懒加载 Collection（首次索引时会触发 _create_kb_instance 建 Milvus Collection）
         collection = await self._get_or_create_milvus_collection(kb_id, embedding_model_spec)
         if not collection:
             raise ValueError(f"Failed to get Milvus collection for {kb_id}")
@@ -679,6 +742,8 @@ class MilvusKB(KnowledgeBase):
         embedding_function = self._get_embedding_function(embedding_model_spec)
 
         file_meta = await self._load_file_meta(kb_id, file_id)
+        # 2. 抢锁：允许 parsed / error_indexing / indexed（重索引）/ 旧遗留 "done"
+        # 注意 indexed 在允许列表里——所以可以从 indexed 状态重新进来做重新索引
         allowed_statuses = {
             FileStatus.PARSED,
             FileStatus.ERROR_INDEXING,
@@ -699,6 +764,7 @@ class MilvusKB(KnowledgeBase):
         if operator_id:
             claim_data["updated_by"] = operator_id
 
+        # 原子条件更新——只有成功改成 INDEXING 才算抢到锁
         claimed_record = await KnowledgeFileRepository().update_fields_if_status(
             kb_id=kb_id,
             file_id=file_id,
@@ -724,11 +790,12 @@ class MilvusKB(KnowledgeBase):
             chunk_parser_config = dict(params.get("chunk_parser_config") or {})
             chunk_parser_config.setdefault("embed_model_id", (await system_options.get())["embed_model"])
             params["chunk_parser_config"] = chunk_parser_config
-            # Read markdown
+
+            # 3. 从 MinIO 读 Markdown
             markdown_content = await self._read_markdown_from_minio(file_meta["markdown_file"])
             filename = file_meta.get("filename")
 
-            # Split
+            # 4. 分块（RAGFlow 风格——按文档类型分发不同分块策略）
             chunks = self._split_text_into_chunks(markdown_content, file_id, filename, params)
             logger.info(
                 f"Split {filename} into {len(chunks)} chunks with params: "
@@ -738,15 +805,16 @@ class MilvusKB(KnowledgeBase):
 
             chunk_stats = self._calculate_chunk_stats(chunks)
 
-            # Clean up existing chunks if any (for re-indexing)
+            # 5. 删旧 chunks（PG + Milvus 双删，支持重新索引）
             await self.delete_file_chunks_only(kb_id, file_id)
 
+            # 6. embedding 批量编码 + 双写（PG chunks 表 + Milvus 向量）
             if chunks:
                 await self._embed_and_store_chunks(kb_id, file_id, collection, chunks, embedding_function)
 
             logger.info(f"Indexed file {file_id} into Milvus")
 
-            # Update status
+            # 7. PG 文件记录更新 status=indexed + chunk_count + token_count
             update_data = {"status": FileStatus.INDEXED, "error_message": None, **chunk_stats}
             if operator_id:
                 update_data["updated_by"] = operator_id
@@ -922,7 +990,20 @@ class MilvusKB(KnowledgeBase):
         agent_call: bool = False,
         **kwargs,
     ) -> list[dict]:
-        """异步查询知识库"""
+        """Milvus 的查询核心——支持 vector / keyword / hybrid 三种模式。
+
+        完整查询流程：
+          1. 懒加载 Collection（首次查询时调 _get_or_create_milvus_collection）
+          2. 合并参数（config.query_options 持久化配置 + kwargs 临时覆盖）
+          3. 根据 search_mode 分三路：
+             - vector：query → embedding → Milvus ANN 搜索 → 相似度阈值过滤
+             - keyword：query → BM25 sparse → Milvus BM25 搜索
+             - hybrid：并行跑 vector + BM25 → WeightedRanker 加权融合
+          4. 可选 file_name 过滤（按文件名后缀匹配，构造 Milvus expr）
+          5. 可选 reranker（外部模型重排）——需先拉 recall_top_k 再截断到 final_top_k
+          6. 可选图谱召回（Neo4j 实体 + 关系扩展，补充向量召回结果）
+          7. 可选 _hydrate_chunk_sources（填 source=filename，因为 Milvus 里只存了 file_id）
+        """
         embedding_model_spec = config.embedding_model_spec
         collection = await self._get_or_create_milvus_collection(kb_id, embedding_model_spec)
         if not collection:
@@ -944,6 +1025,7 @@ class MilvusKB(KnowledgeBase):
             if search_mode not in {"vector", "keyword", "hybrid"}:
                 search_mode = "vector"
 
+            # reranker / 图谱召回 需要先拉更大的候选集再精排
             use_reranker = bool(merged_kwargs.get("use_reranker", False))
             use_graph_retrieval = bool(merged_kwargs.get("use_graph_retrieval", False))
             if use_reranker or use_graph_retrieval:
@@ -952,13 +1034,18 @@ class MilvusKB(KnowledgeBase):
             else:
                 recall_top_k = final_top_k
 
+            # file_name 过滤——先去 PG 查匹配的 file_id，再拼 Milvus expr 过滤
             file_expr = await self._build_file_name_expr(kb_id, merged_kwargs.get("file_name"))
             if file_expr:
                 logger.debug(f"Using filter expression: {file_expr}")
 
             output_fields = ["content", "chunk_id", "file_id", "chunk_index"]
             retrieved_chunks: list[dict] = []
+
+            # ---------- 模式 1：vector 向量检索 ----------
             if search_mode == "vector":
+                # 注意 embedding_function 用 sync=True——encode 本身是纯 CPU/网络 IO，
+                # 放到 asyncio.to_thread 里跑即可，不需要在 Milvus 的 IO 线程池里
                 embedding_function = self._get_embedding_function(embedding_model_spec, sync=True)
                 query_embedding = await _run_milvus_query_io(embedding_function, [query_text])
 
@@ -976,6 +1063,7 @@ class MilvusKB(KnowledgeBase):
 
                 if results and len(results) > 0 and len(results[0]) > 0:
                     for hit in results[0]:
+                        # 余弦相似度转 [0,1] 分数（Milvus 返回的是距离，余弦距离=1-cos_sim）
                         similarity = hit.distance if metric_type == VECTOR_METRIC_TYPE else 1 / (1 + hit.distance)
                         if similarity < similarity_threshold:
                             continue
@@ -986,7 +1074,10 @@ class MilvusKB(KnowledgeBase):
                     f"Milvus vector query response: {len(retrieved_chunks)} chunks found (after similarity filtering)"
                 )
 
+            # ---------- 模式 2：keyword 关键词检索（BM25） ----------
             elif search_mode == "keyword":
+                # Milvus 内置 BM25——写入时通过 BM25 function 根据 content 自动生成 sparse 向量
+                # 查询时直接对 content_sparse 字段做 ANN 搜索，metric_type="BM25"
                 bm25_top_k = int(merged_kwargs.get("bm25_top_k", recall_top_k))
                 bm25_top_k = max(bm25_top_k, 1)
                 bm25_drop_ratio_search = float(merged_kwargs.get("bm25_drop_ratio_search", 0.0))
@@ -1012,7 +1103,11 @@ class MilvusKB(KnowledgeBase):
                         )
 
                 logger.debug(f"Milvus BM25 query response: {len(retrieved_chunks)} chunks found")
+
+            # ---------- 模式 3：hybrid 混合检索（vector + BM25 → WeightedRanker） ----------
             else:
+                # 同时向 ANN 发两路请求——一个对 embedding 字段做向量搜索，一个对 content_sparse 做 BM25
+                # 用 WeightedRanker(vector_weight, bm25_weight) 加权融合两路分数
                 embedding_function = self._get_embedding_function(embedding_model_spec, sync=True)
                 query_embedding = await _run_milvus_query_io(embedding_function, [query_text])
                 bm25_top_k = int(merged_kwargs.get("bm25_top_k", recall_top_k))
