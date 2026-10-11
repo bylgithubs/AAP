@@ -257,13 +257,20 @@ async def create_database(
     share_config: dict | None = Body(None),
     current_user: User = Depends(get_admin_user),
 ):
-    """创建知识库"""
+    """创建知识库。
+
+    流程：Manager.create_database() 校验 → 生成随机 kb_id → 写 PG knowledge_bases（权威事实）
+          → 建工作目录。Milvus Collection 不在此处创建，留到第一个文件 index_file 时懒加载。
+          路由返回后立即调 agent_manager.reload_all()——因为新 KB 会出现在 Agent 工具列表里。
+    """
     logger.debug(
         f"Create database {database_name} with kb_type {kb_type}, "
         f"additional_params {additional_params}, llm_model_spec {llm_model_spec}, "
         f"embedding_model_spec {embedding_model_spec}, share_config {share_config}"
     )
     try:
+        # ★ 调 Manager 中枢：校验 → 生成 kb_id → 写 PG → 建工作目录
+        # Milvus Collection 不会在这里创建——懒加载到 index_file 时
         database_info = await knowledge_base.create_database(
             database_name,
             description,
@@ -753,13 +760,20 @@ async def add_documents(
     params: dict = Body(...),
     current_user: User = Depends(require_knowledge_base_manage),
 ):
-    """添加文档到知识库（上传 -> 解析 -> 可选入库）"""
+    """添加文档到知识库——三阶段流水线打包在 Tasker 后台任务里。
+
+    三阶段：add_file_record（登记入册 → status=uploaded）
+            → parse_file（抢锁+OCR → status=parsed）
+            → index_file（可选，抢锁+分块+embedding+双写 → status=indexed）
+    路由立即返回 task_id，前端轮询进度。各阶段之间靠 PostgreSQL 状态机衔接，
+    每个阶段用 update_fields_if_status 原子抢锁保证并发安全。
+    """
     logger.debug(f"Add documents for kb_id {kb_id}: {items} {params=}")
     await _ensure_database_supports_documents(kb_id, "文档添加/解析/入库")
 
     params = _ensure_document_params(params)
     content_type = params.get("content_type", "file")
-    # 自动入库参数
+    # auto_index=True 时三阶段自动串完；=False 时只执行阶段一+二，留到用户手动入库
     auto_index = params.get("auto_index", False)
     indexing_params = {}
     chunk_preset_id = params.get("chunk_preset_id")
@@ -794,6 +808,9 @@ async def add_documents(
                 await context.set_progress(progress, f"[1/3] 添加记录 {idx}/{total}")
 
                 try:
+                    # ★ 第一阶段：登记入册——Manager → MilvusKB/base.add_file_record
+                    # 内部：prepare_item_metadata 生成 file_id → 初始 status=uploaded → PG INSERT knowledge_files
+                    # 只写档案，不做解析、不碰 Milvus
                     file_meta = await knowledge_base.add_file_record(
                         kb_id,
                         item,
@@ -831,6 +848,10 @@ async def add_documents(
                 item = record["item"]
                 file_id = record["file_id"]
                 try:
+                    # ★ 第二阶段：解析——Manager → MilvusKB/base.parse_file
+                    # 内部：抢锁（uploaded→parsing）→ MinIO 下载原件 → parse_document OCR → 生成 Markdown
+                    # Markdown 存 MinIO parsed bucket → PG 写回 status=parsed
+                    # 失败或取消则 status=error_parsing（下次可重试）
                     file_meta = await knowledge_base.parse_file(kb_id, file_id, operator_id=current_user.uid)
                     record["file_meta"] = file_meta
                     if not auto_index or file_meta.get("status") != "parsed":
@@ -863,6 +884,12 @@ async def add_documents(
                         await knowledge_base.update_file_params(
                             kb_id, file_id, indexing_params, operator_id=current_user.uid
                         )
+                        # ★ 第三阶段：入库——Manager → MilvusKB.index_file（Milvus 独有核心）
+                        # 内部：懒加载 Collection（首次触发 _create_kb_instance 建 Milvus Collection）
+                        # 抢锁（parsed→indexing）→ MinIO 读 Markdown → RAGFlow 风格分块
+                        # → embedding 批量编码 → asyncio.gather 双写 PG chunks 表 + Milvus
+                        # 失败回滚两边 → PG 写回 status=indexed + chunk_count/token_count
+                        # 状态机允许 indexed 重新进来——支持"重新索引"
                         result = await knowledge_base.index_file(
                             kb_id, file_id, operator_id=current_user.uid, params=indexing_params
                         )
@@ -1752,9 +1779,19 @@ async def query_knowledge_base(
     meta: dict = Body(...),
     current_user: User = Depends(require_knowledge_base_read),
 ):
-    """查询知识库"""
+    """查询知识库——Manager 路由到 executor.aquery。
+
+    MilvusKB 内部按 search_mode 分三路：
+      vector（默认）：用户问题 embedding → Milvus ANN 向量搜索 → 相似度阈值过滤
+      keyword：BM25 全文搜索
+      hybrid：向量 + BM25 并行 → WeightedRanker 加权融合
+    可选扩展：file_name 过滤 / reranker 精排 / 图谱召回 / _hydrate_chunk_sources 填来源文件名
+    """
     logger.debug(f"Query knowledge base {kb_id}: {query}")
     try:
+        # ★ Manager 转发：get_kb_config → 拿 executor → executor.aquery
+        # MilvusKB: search_mode 分三路检索 → 可选 reranker / 图谱召回 → 填 source 文件名
+        # 只读连接器: 调外部 API 直接透传
         result = await knowledge_base.aquery(query, kb_id=kb_id, **meta)
         return {"result": result, "status": "success"}
     except Exception as e:
