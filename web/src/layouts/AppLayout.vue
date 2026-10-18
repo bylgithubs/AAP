@@ -482,7 +482,7 @@ provide('settingsModal', {
         <div class="github nav-item" @click.stop>
           <a-tooltip placement="right" :open="sidebarCollapsed ? undefined : false">
             <template #title>欢迎 Star</template>
-            <a href="https://github.com/xerrors/AAP" target="_blank" class="github-link">
+            <a href="https://gitee.com/bylgitees/AAP" target="_blank" class="github-link">
               <GithubOutlined class="icon" />
               <span class="nav-text">GitHub</span>
               <span v-if="githubStars > 0" class="github-stars">

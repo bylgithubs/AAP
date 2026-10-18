@@ -43,7 +43,7 @@ export default defineConfig({
       { text: '快速开始', link: '/intro/quick-start' },
       { text: '智能体开发', link: '/agents/agents-config' },
       { text: '机制详解', link: '/mechanisms/' },
-      { text: 'English', link: 'https://github.com/xerrors/AAP/blob/main/README.en.md' }
+      { text: 'English', link: 'https://gitee.com/bylgitees/AAP/blob/main/README.en.md' }
     ],
 
     sidebar: [
@@ -121,7 +121,7 @@ export default defineConfig({
     ],
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/xerrors/AAP' }
+      { icon: 'github', link: 'https://gitee.com/bylgitees/AAP' }
     ],
 
     footer: {
@@ -130,7 +130,7 @@ export default defineConfig({
     },
 
     editLink: {
-      pattern: 'https://github.com/xerrors/AAP/edit/main/docs/:path',
+      pattern: 'https://gitee.com/bylgitees/AAP/edit/main/docs/:path',
       text: '在 GitHub 上编辑此页'
     },
 

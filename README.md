@@ -2,7 +2,7 @@
 
 AAP 是一个可私有部署的多租户知识智能体平台。它把知识库检索、知识图谱、LangGraph 多智能体编排、MCP/Skills、沙盒工具和权限管理放进同一个工作区。
 
-[项目主页](https://xerrors.github.io/AAP/) · [快速开始](https://xerrors.github.io/AAP/intro/quick-start) · [演示视频](https://www.bilibili.com/video/BV1erE26iEgv/) · [版本记录](https://github.com/xerrors/AAP/releases) · [English](README.en.md)
+[项目主页](https://xerrors.github.io/AAP/) · [快速开始](https://xerrors.github.io/AAP/intro/quick-start) · [演示视频](https://www.bilibili.com/video/BV1erE26iEgv/) · [版本记录](https://gitee.com/bylgitees/AAP/releases) · [English](README.en.md)
 
 ## AAP 能做什么
 
@@ -34,7 +34,7 @@ AAP 面向需要自己掌握数据、模型和权限的团队：
 ### 1. 获取代码并初始化
 
 ```bash
-git clone --branch v0.7.2 --depth 1 https://github.com/xerrors/AAP.git
+git clone --branch v0.7.2 --depth 1 https://gitee.com/bylgitees/AAP.git
 cd AAP
 
 # Linux/macOS

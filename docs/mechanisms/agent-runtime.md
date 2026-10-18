@@ -66,12 +66,12 @@ Viewer、附件和 artifact API 通过持久化 Workspace/Workdir 读取文件�
 
 ## 源码和验证入口
 
-- [Context 与资源归一化](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/context.py)
-- [BaseAgent](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/base.py)
-- [Chatbot graph](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/buildin/chatbot/graph.py)
-- [SubAgent graph](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/buildin/subagent/graph.py)
-- [Memory middleware](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/middlewares/memory.py)
-- [运行时上下文 unit](https://github.com/xerrors/AAP/tree/main/backend/test/unit/agents)
-- [Agent 主链路 E2E](https://github.com/xerrors/AAP/tree/main/backend/test/e2e)
+- [Context 与资源归一化](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/context.py)
+- [BaseAgent](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/base.py)
+- [Chatbot graph](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/buildin/chatbot/graph.py)
+- [SubAgent graph](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/buildin/subagent/graph.py)
+- [Memory middleware](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/middlewares/memory.py)
+- [运行时上下文 unit](https://gitee.com/bylgitees/AAP/tree/main/backend/test/unit/agents)
+- [Agent 主链路 E2E](https://gitee.com/bylgitees/AAP/tree/main/backend/test/e2e)
 
 修改配置、权限、模型可见输入、文件作用域或恢复语义时，同时验证对应的 unit、integration 或 E2E，并回读最终 state、消息、文件或协议结果。

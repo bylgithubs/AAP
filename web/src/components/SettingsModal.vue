@@ -255,7 +255,7 @@ const activeTab = ref('account')
 const showStarCard = ref(true)
 
 const STAR_CARD_STORAGE_KEY = 'aap-settings-star-card-dismissed'
-const projectRepoUrl = 'https://github.com/xerrors/AAP'
+const projectRepoUrl = 'https://gitee.com/bylgitees/AAP'
 
 const visible = computed({
   get: () => props.visible,

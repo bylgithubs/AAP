@@ -59,6 +59,6 @@ docker compose up -d --force-recreate api worker
 
 ## 代码和测试入口
 
-- [Langfuse 服务](https://github.com/xerrors/AAP/blob/main/backend/package/aap/services/langfuse_service.py)
-- [反馈服务](https://github.com/xerrors/AAP/blob/main/backend/package/aap/services/feedback_service.py)
-- [Langfuse 单元测试](https://github.com/xerrors/AAP/blob/main/backend/test/unit/services/test_langfuse_service.py)
+- [Langfuse 服务](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/services/langfuse_service.py)
+- [反馈服务](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/services/feedback_service.py)
+- [Langfuse 单元测试](https://gitee.com/bylgitees/AAP/blob/main/backend/test/unit/services/test_langfuse_service.py)

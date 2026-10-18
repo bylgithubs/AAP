@@ -41,4 +41,4 @@ docker compose up -d --force-recreate api worker
 
 没有工具时，检查 `WEB_SEARCH_PROVIDER` 拼写、对应 Key 是否存在，以及 API/worker 是否已经重新创建。调用失败时查看 worker 日志和供应商响应；不要把完整请求头或密钥贴出来。
 
-实现入口：[网页搜索工具](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/toolkits/buildin/tools.py)。
+实现入口：[网页搜索工具](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/toolkits/buildin/tools.py)。

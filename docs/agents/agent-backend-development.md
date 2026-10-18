@@ -104,11 +104,11 @@ context_schema
 
 ## 源码和测试
 
-- [BaseAgent](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/base.py)
-- [Context](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/context.py)
-- [Chatbot graph](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/buildin/chatbot/graph.py)
-- [Agent 自动发现](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/buildin/__init__.py)
-- [Agent unit tests](https://github.com/xerrors/AAP/tree/main/backend/test/unit/agents)
-- [Agent integration/E2E](https://github.com/xerrors/AAP/tree/main/backend/test/e2e)
+- [BaseAgent](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/base.py)
+- [Context](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/context.py)
+- [Chatbot graph](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/buildin/chatbot/graph.py)
+- [Agent 自动发现](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/buildin/__init__.py)
+- [Agent unit tests](https://gitee.com/bylgitees/AAP/tree/main/backend/test/unit/agents)
+- [Agent integration/E2E](https://gitee.com/bylgitees/AAP/tree/main/backend/test/e2e)
 
 改变持久配置、权限、模型可见输入、Run 生命周期或文件边界时，先按 [AAP Spec Loop](../develop-guides/spec-loop.md) 建立相应的决策和验证范围。

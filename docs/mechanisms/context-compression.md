@@ -91,14 +91,14 @@ Summary 的触发使用近似 token 统计；主模型返回的 `usage_metadata`
 
 ## 源码和验证入口
 
-- [Summary middleware](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/middlewares/summary.py)
-- [Agent 配置](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/context.py)
-- [Chatbot graph](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/buildin/chatbot/graph.py)
-- [SubAgent graph](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/buildin/subagent/graph.py)
-- [SSE 和聊天服务](https://github.com/xerrors/AAP/blob/main/backend/package/aap/services/chat_service.py)
-- [Token usage](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/middlewares/token_usage.py)
-- [Summary unit tests](https://github.com/xerrors/AAP/tree/main/backend/test/unit/middlewares)
-- [Summary graph configuration tests](https://github.com/xerrors/AAP/blob/main/backend/test/unit/agents/test_summary_graph_config.py)
-- [Real-model integration test](https://github.com/xerrors/AAP/blob/main/backend/test/integration/services/test_summary_middleware_real_model.py)
+- [Summary middleware](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/middlewares/summary.py)
+- [Agent 配置](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/context.py)
+- [Chatbot graph](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/buildin/chatbot/graph.py)
+- [SubAgent graph](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/buildin/subagent/graph.py)
+- [SSE 和聊天服务](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/services/chat_service.py)
+- [Token usage](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/middlewares/token_usage.py)
+- [Summary unit tests](https://gitee.com/bylgitees/AAP/tree/main/backend/test/unit/middlewares)
+- [Summary graph configuration tests](https://gitee.com/bylgitees/AAP/blob/main/backend/test/unit/agents/test_summary_graph_config.py)
+- [Real-model integration test](https://gitee.com/bylgitees/AAP/blob/main/backend/test/integration/services/test_summary_middleware_real_model.py)
 
 修改压缩逻辑时，至少验证低于入口、仅 L1、进入 L2、历史写入失败、摘要模型失败和 overflow 尾部裁剪；oracle 应读取消息视图、state update、文件或 SSE 协议结果。

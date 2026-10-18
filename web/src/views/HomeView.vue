@@ -116,7 +116,7 @@
         <div class="header-actions">
           <a
             class="github-link"
-            href="https://github.com/xerrors/AAP"
+            href="https://gitee.com/bylgitees/AAP"
             target="_blank"
             rel="noopener noreferrer"
             aria-label="GitHub"

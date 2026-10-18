@@ -84,13 +84,13 @@ Viewer 和 Agent 看到不同内容时，先核对同一 `uid`、Conversation �
 
 ## 源码定位与验证
 
-- [Sandbox provider](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/backends/sandbox/provider.py)：runtime identity、缓存和 keepalive
-- [Workspace 路径](https://github.com/xerrors/AAP/blob/main/backend/package/aap/workspace/paths.py)：uid 与 Workdir 映射
-- [Workspace 文件系统](https://github.com/xerrors/AAP/blob/main/backend/package/aap/workspace/filesystem.py)：宿主 no-follow 文件原语
-- [provisioner](https://github.com/xerrors/AAP/blob/main/docker/sandbox_provisioner/app.py)：Docker/Kubernetes 创建、代理和回收
-- [storage migration](https://github.com/xerrors/AAP/blob/main/backend/package/aap/storage_migration.py)：历史布局迁移
-- [Sandbox backend unit tests](https://github.com/xerrors/AAP/tree/main/backend/test/unit/backends)
-- [Workspace/Workdir unit tests](https://github.com/xerrors/AAP/tree/main/backend/test/unit/workspace)
-- [Project Workdir provisioner integration](https://github.com/xerrors/AAP/blob/main/backend/test/integration/services/test_project_workdir_provisioner.py)
+- [Sandbox provider](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/backends/sandbox/provider.py)：runtime identity、缓存和 keepalive
+- [Workspace 路径](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/workspace/paths.py)：uid 与 Workdir 映射
+- [Workspace 文件系统](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/workspace/filesystem.py)：宿主 no-follow 文件原语
+- [provisioner](https://gitee.com/bylgitees/AAP/blob/main/docker/sandbox_provisioner/app.py)：Docker/Kubernetes 创建、代理和回收
+- [storage migration](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/storage_migration.py)：历史布局迁移
+- [Sandbox backend unit tests](https://gitee.com/bylgitees/AAP/tree/main/backend/test/unit/backends)
+- [Workspace/Workdir unit tests](https://gitee.com/bylgitees/AAP/tree/main/backend/test/unit/workspace)
+- [Project Workdir provisioner integration](https://gitee.com/bylgitees/AAP/blob/main/backend/test/integration/services/test_project_workdir_provisioner.py)
 
 修改 identity、挂载、路径或清理语义时，除了相关 unit，还要验证真实 Docker/PVC 挂载和最终 POSIX 文件字节。

@@ -63,7 +63,7 @@ PostgreSQL 保存请求、运行、消息、知识库元数据和 LangGraph chec
 - **LITE 模式**：保留认证、智能体、聊天、Skills、MCP、模型和工作区，跳过知识库、图谱和评估的重运行时。相关入口不会注册，前端也会根据能力发现结果隐藏。
 - **沙盒承载**：应用通过 `sandbox-provisioner` 访问动态沙盒，底层可以使用 Docker 或 Kubernetes。`memory` 仅用于测试，不提供真实隔离。
 
-开发环境和默认服务拓扑以仓库根目录的 [ARCHITECTURE.md](https://github.com/xerrors/AAP/blob/main/ARCHITECTURE.md) 与 [docker-compose.yml](https://github.com/xerrors/AAP/blob/main/docker-compose.yml) 为准。
+开发环境和默认服务拓扑以仓库根目录的 [ARCHITECTURE.md](https://gitee.com/bylgitees/AAP/blob/main/ARCHITECTURE.md) 与 [docker-compose.yml](https://gitee.com/bylgitees/AAP/blob/main/docker-compose.yml) 为准。
 
 ## 技术栈
 

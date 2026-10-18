@@ -64,8 +64,8 @@
 
 ## 源码和测试
 
-- [知识库路由](https://github.com/xerrors/AAP/blob/main/backend/server/routers/knowledge_router.py)
-- [导图工具](https://github.com/xerrors/AAP/blob/main/backend/package/aap/knowledge/utils/mindmap_utils.py)
-- [图谱服务](https://github.com/xerrors/AAP/blob/main/backend/package/aap/knowledge/graphs/milvus_graph_service.py)
-- [知识库 unit tests](https://github.com/xerrors/AAP/tree/main/backend/test/unit/knowledge)
-- [图谱和知识库 integration](https://github.com/xerrors/AAP/tree/main/backend/test/integration/api)
+- [知识库路由](https://gitee.com/bylgitees/AAP/blob/main/backend/server/routers/knowledge_router.py)
+- [导图工具](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/knowledge/utils/mindmap_utils.py)
+- [图谱服务](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/knowledge/graphs/milvus_graph_service.py)
+- [知识库 unit tests](https://gitee.com/bylgitees/AAP/tree/main/backend/test/unit/knowledge)
+- [图谱和知识库 integration](https://gitee.com/bylgitees/AAP/tree/main/backend/test/integration/api)

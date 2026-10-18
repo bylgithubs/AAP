@@ -2,7 +2,7 @@
 import { ref, computed } from 'vue'
 import { withBase } from 'vitepress'
 
-const GITHUB = 'https://github.com/xerrors/AAP'
+const GITHUB = 'https://gitee.com/bylgitees/AAP'
 const DEMO = 'https://www.bilibili.com/video/BV1TZEx6NEit/'
 
 // 使用稳定、可直接验证的能力标签，避免首页数据随版本漂移。
@@ -469,7 +469,7 @@ const vReveal = {
         </header>
         <div v-reveal class="yx-quick">
           <pre class="yx-code"><code><span class="yx-c-cmt"># 1. 克隆并初始化</span>
-git clone --branch v0.7.2 --depth 1 https://github.com/xerrors/AAP.git
+git clone --branch v0.7.2 --depth 1 https://gitee.com/bylgitees/AAP.git
 cd AAP && ./scripts/init.sh
 
 <span class="yx-c-cmt"># 2. 使用 Docker 启动</span>

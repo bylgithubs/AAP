@@ -60,7 +60,7 @@ MCP 配置从 PostgreSQL 读取，工具对象按配置哈希缓存。修改连�
 
 `stdio` MCP 等价于在 API/worker 容器内启动一个进程，只适合经过代码审查且必须本地运行的系统能力。远程服务可以承载时，优先使用 SSE 或 Streamable HTTP。
 
-开发者在 [`service.py`](https://github.com/xerrors/AAP/blob/main/backend/package/aap/agents/mcp/service.py) 的 `_DEFAULT_MCP_SERVERS` 中添加固定定义：
+开发者在 [`service.py`](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/agents/mcp/service.py) 的 `_DEFAULT_MCP_SERVERS` 中添加固定定义：
 
 ```python
 _DEFAULT_MCP_SERVERS = {

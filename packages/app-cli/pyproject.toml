@@ -31,9 +31,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/xerrors/AAP"
-Repository = "https://github.com/xerrors/AAP"
-Issues = "https://github.com/xerrors/AAP/issues"
+Homepage = "https://gitee.com/bylgitees/AAP"
+Repository = "https://gitee.com/bylgitees/AAP"
+Issues = "https://gitee.com/bylgitees/AAP/issues"
 
 [project.scripts]
 aap = "aap_cli.main:app"

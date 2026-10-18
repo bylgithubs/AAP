@@ -49,4 +49,4 @@ docker compose up -d --force-recreate api worker
 - API/worker 可以访问模型服务；
 - 响应延迟符合预期。
 
-不要在日志或 Issue 中贴出包含真实敏感数据的原文。配置项由 [`options.py`](https://github.com/xerrors/AAP/blob/main/backend/package/aap/config/options.py) 定义，检查逻辑由 [`guard.py`](https://github.com/xerrors/AAP/blob/main/backend/package/aap/utils/guard.py) 和聊天服务负责。
+不要在日志或 Issue 中贴出包含真实敏感数据的原文。配置项由 [`options.py`](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/config/options.py) 定义，检查逻辑由 [`guard.py`](https://gitee.com/bylgitees/AAP/blob/main/backend/package/aap/utils/guard.py) 和聊天服务负责。
