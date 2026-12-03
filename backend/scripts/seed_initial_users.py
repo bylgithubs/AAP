@@ -16,9 +16,14 @@ for import_path in (APP_ROOT, APP_ROOT / "package"):
         sys.path.insert(0, import_path_str)
 
 SUPERADMIN_UID = "user123"
-SUPERADMIN_NAME = "byl"
+SUPERADMIN_NAME = "user123"
 SUPERADMIN_PHONE_NUMBER = "15700000000"
 SUPERADMIN_PASSWORD = "user123"
+
+SECOND_SUPERADMIN_UID = "admin123"
+SECOND_SUPERADMIN_NAME = "admin123"
+SECOND_SUPERADMIN_PASSWORD = "admin123"
+
 DEFAULT_USER_PASSWORD = "user123"
 
 
@@ -92,7 +97,15 @@ async def seed_initial_users() -> None:
                     role="superadmin",
                     department_id=departments["dev"].id,
                     last_login=utc_now_naive(),
-                )
+                ),
+                User(
+                    username=SECOND_SUPERADMIN_NAME,
+                    uid=SECOND_SUPERADMIN_UID,
+                    phone_number=None,
+                    password_hash=AuthUtils.hash_password(SECOND_SUPERADMIN_PASSWORD),
+                    role="superadmin",
+                    department_id=departments["dev"].id,
+                ),
             ]
 
             for department_seed in DEPARTMENTS:
@@ -135,11 +148,13 @@ def main() -> int:
         return 1
 
     print(
-        f"初始化完成：已创建超级管理员 {SUPERADMIN_NAME}（{SUPERADMIN_UID}）、"
+        f"初始化完成：已创建超级管理员 {SUPERADMIN_NAME}（{SUPERADMIN_UID}，默认）、"
+        f"{SECOND_SUPERADMIN_NAME}（{SECOND_SUPERADMIN_UID}）、"
         "3 个部门、6 个部门管理员和 14 个普通用户。"
     )
-    print("超级管理员密码：zwj12138")
-    print("部门管理员和普通用户默认密码：aap123456")
+    print(f"超级管理员 {SUPERADMIN_UID} 密码：{SUPERADMIN_PASSWORD}")
+    print(f"超级管理员 {SECOND_SUPERADMIN_UID} 密码：{SECOND_SUPERADMIN_PASSWORD}")
+    print(f"部门管理员和普通用户默认密码：{DEFAULT_USER_PASSWORD}")
     return 0
 
 
