@@ -1,5 +1,5 @@
 
-.PHONY: up up-lite down logs lint format seed reset test verify-trust audit-dependencies audit-licenses dev-sync dev-infra dev-infra-lite dev-init dev-seed dev-api dev-worker dev-down pycharm-env
+.PHONY: up up-lite down logs lint format seed reset test verify-trust audit-dependencies audit-licenses dev-sync dev-infra dev-infra-lite dev-init dev-seed dev-api dev-worker dev-web dev-erp dev-start dev-stop dev-down pycharm-env
 
 PYTEST_ARGS ?=
 BACKEND_PYTHON ?= $(shell cat backend/.python-version)
@@ -59,8 +59,12 @@ seed:
 #   make dev-init          # prepare runtime dirs + workspace dirs from DB
 #   make dev-api           # terminal 1: API on http://127.0.0.1:5050 (--reload)
 #   make dev-worker        # terminal 2: ARQ worker
+#   make dev-web           # terminal 3: Vite dev server on http://127.0.0.1:5173
+#   make dev-erp           # terminal 4: ERP API (:8080) + ERP MCP server (:8081)
 #   make pycharm-env       # print env vars for a PyCharm Run/Debug Configuration
-#   make dev-down          # stop infra containers (Ctrl+C the local api/worker first)
+#   make dev-start         # one-shot background start of api / worker / web / erp (logs to runtime/local/logs)
+#   make dev-stop          # one-shot stop of host-run api / worker / web frontend / erp
+#   make dev-down          # stop infra containers (run dev-stop first to kill host processes)
 
 dev-sync:
 	cd backend && UV_PYTHON=$(BACKEND_PYTHON) uv sync
@@ -106,6 +110,30 @@ dev-worker:
 		exit 1; \
 	fi
 	cd backend && ../scripts/dev/run_local.sh exec uv run python -m arq server.worker_main.WorkerSettings
+
+dev-web:
+	cd web && pnpm dev
+
+dev-erp:
+	cd erp && (trap 'kill 0' INT TERM; uv run python main.py & uv run python mcp_server.py & wait)
+
+dev-start:
+	@if [ ! -f .env ]; then \
+		echo "Error: .env file not found. Please create it from .env.template"; \
+		exit 1; \
+	fi
+	bash scripts/dev/start_local.sh
+
+# One-shot stop of every host-run local-debug process (nothing containerized is touched).
+# Matches by command line so processes launched from PyCharm Run/Debug are caught too;
+# ports are only a fallback. TERM first, KILL any stragglers after 1s.
+dev-stop:
+	@echo "==> Stopping local PyCharm debug host processes (api / worker / web / erp) ..."
+	@echo "[1/4] api (uvicorn :5050) ..."; pkill -TERM -f 'uvicorn server.main:app' 2>/dev/null; sleep 1; pkill -KILL -f 'uvicorn server.main:app' 2>/dev/null; true
+	@echo "[2/4] worker (arq) ..."; pkill -TERM -f 'arq server.worker_main' 2>/dev/null; sleep 1; pkill -KILL -f 'arq server.worker_main' 2>/dev/null; true
+	@echo "[3/4] web frontend (vite :5173) ..."; lsof -ti:5173 2>/dev/null | xargs -r kill 2>/dev/null; pkill -TERM -f 'vite/bin/vite' 2>/dev/null; sleep 1; lsof -ti:5173 2>/dev/null | xargs -r kill -9 2>/dev/null; pkill -KILL -f 'vite/bin/vite' 2>/dev/null; true
+	@echo "[4/4] erp (api :8080 / mcp :8081) ..."; pkill -TERM -f 'erp/main.py' 2>/dev/null; pkill -TERM -f 'erp/mcp_server.py' 2>/dev/null; lsof -ti:8080 2>/dev/null | xargs -r kill 2>/dev/null; lsof -ti:8081 2>/dev/null | xargs -r kill 2>/dev/null; sleep 1; pkill -KILL -f 'erp/main.py' 2>/dev/null; pkill -KILL -f 'erp/mcp_server.py' 2>/dev/null; lsof -ti:8080 2>/dev/null | xargs -r kill -9 2>/dev/null; lsof -ti:8081 2>/dev/null | xargs -r kill -9 2>/dev/null; true
+	@echo "==> Done. Remaining matches (should be empty):"; ps -eo pid,command | grep -E 'uvicorn server\.main:app|arq server\.worker_main|vite/bin/vite|erp/main\.py|erp/mcp_server\.py' | grep -v grep || echo "  (none - all stopped)"
 
 dev-down:
 	docker compose down

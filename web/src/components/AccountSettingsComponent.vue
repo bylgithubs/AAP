@@ -122,9 +122,10 @@ import { message } from 'ant-design-vue'
 import { Building2, RefreshCw, ShieldCheck, Upload } from '@lucide/vue'
 import FallbackAvatar from '@/components/common/FallbackAvatar.vue'
 import { useUserStore } from '@/stores/user'
-import { generatePixelAvatar } from '@/utils/pixelAvatar'
+import { useInfoStore } from '@/stores/info'
 
 const userStore = useUserStore()
+const infoStore = useInfoStore()
 const avatarUploading = ref(false)
 const refreshing = ref(false)
 const savingField = ref('')
@@ -137,7 +138,7 @@ const profileDraft = reactive({
   phone_number: ''
 })
 
-const avatarDefaultSrc = computed(() => (userStore.uid ? generatePixelAvatar(userStore.uid) : ''))
+const avatarDefaultSrc = computed(() => infoStore.organization?.avatar || '/avatar.svg')
 
 const userRoleText = computed(() => {
   switch (userStore.userRole) {

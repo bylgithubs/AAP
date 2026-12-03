@@ -43,6 +43,19 @@ export PADDLEX_URI="http://localhost:8080"
 # host.docker.internal (see aap.utils.get_docker_safe_url / minio client).
 unset RUNNING_IN_DOCKER HOST_IP
 
+# Local debugging bypasses any system/HTTP proxy for loopback addresses, so the
+# host-run API/Worker can reach local MCP servers (e.g. erp-mcp on :8081) and
+# other infra directly. httpx/requests honor the OS proxy on macOS and would
+# otherwise route 127.0.0.1 through the proxy and fail (502). External calls
+# (LLM, search) still go through the configured proxy.
+_LOCAL_NO_PROXY="127.0.0.1,localhost,::1,0.0.0.0"
+case ",${NO_PROXY:-}," in
+  *",127.0.0.1,"*) ;;
+  *) NO_PROXY="${NO_PROXY:+${NO_PROXY},}${_LOCAL_NO_PROXY}" ;;
+esac
+export NO_PROXY
+export no_proxy="${NO_PROXY}"
+
 export AAP_ENV="${AAP_ENV:-development}"
 export LITE_MODE="${LITE_MODE:-false}"
 
@@ -82,7 +95,7 @@ if [ "${mode}" = "print-env" ]; then
   keys+=(POSTGRES_URL REDIS_URL MINIO_URI NEO4J_URI MILVUS_URI MILVUS_DB_NAME \
          SANDBOX_PROVISIONER_URL MINERU_API_URI PADDLEX_URI \
          AAP_USER_DATA_DIR AAP_SKILL_DATA_DIR AAP_SKILL_PROJECTION_DIR AAP_RUNTIME_DIR \
-         NLTK_DATA RAPIDOCR_MODEL_DIR)
+         NLTK_DATA RAPIDOCR_MODEL_DIR NO_PROXY)
   seen=""
   for key in "${keys[@]}"; do
     case " ${seen} " in *" ${key} "*) continue ;; esac

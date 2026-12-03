@@ -78,7 +78,6 @@ import DebugComponent from '@/components/DebugComponent.vue'
 import { message } from 'ant-design-vue'
 import { BookOpen, Sun, Moon, LogOut, Settings, Terminal } from '@lucide/vue'
 import { useThemeStore } from '@/stores/theme'
-import { generatePixelAvatar } from '@/utils/pixelAvatar'
 import FallbackAvatar from '@/components/common/FallbackAvatar.vue'
 
 const router = useRouter()
@@ -90,7 +89,7 @@ const slots = useSlots()
 // Inject settings modal methods
 const { openSettingsModal } = inject('settingsModal', {})
 
-const avatarDefaultSrc = computed(() => (userStore.uid ? generatePixelAvatar(userStore.uid) : ''))
+const avatarDefaultSrc = computed(() => infoStore.organization?.avatar || '/avatar.svg')
 
 defineProps({
   showRole: {
