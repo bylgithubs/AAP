@@ -15,11 +15,11 @@ for import_path in (APP_ROOT, APP_ROOT / "package"):
     if import_path_str not in sys.path:
         sys.path.insert(0, import_path_str)
 
-SUPERADMIN_UID = "zwj"
-SUPERADMIN_NAME = "张文杰"
-SUPERADMIN_PHONE_NUMBER = "15251638888"
-SUPERADMIN_PASSWORD = "zwj12138"
-DEFAULT_USER_PASSWORD = "aap123456"
+SUPERADMIN_UID = "user123"
+SUPERADMIN_NAME = "byl"
+SUPERADMIN_PHONE_NUMBER = "15700000000"
+SUPERADMIN_PASSWORD = "user123"
+DEFAULT_USER_PASSWORD = "user123"
 
 
 class DepartmentSeed(TypedDict):

@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：feature
-Owner：packages/aap-cli/src/aap_cli/agent.py
+Owner：packages/app-cli/src/aap_cli/agent.py
 
 ## 问题
 

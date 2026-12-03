@@ -1,5 +1,5 @@
 
-.PHONY: up up-lite down logs lint format seed reset test verify-trust audit-dependencies audit-licenses
+.PHONY: up up-lite down logs lint format seed reset test verify-trust audit-dependencies audit-licenses dev-sync dev-infra dev-infra-lite dev-init dev-seed dev-api dev-worker dev-down pycharm-env
 
 PYTEST_ARGS ?=
 BACKEND_PYTHON ?= $(shell cat backend/.python-version)
@@ -45,6 +45,92 @@ logs:
 
 seed:
 	docker compose exec api uv run --no-sync --no-dev python scripts/seed_initial_users.py
+
+######################
+# LOCAL DEBUG (PyCharm / host run)
+######################
+# Infra services keep running in Docker with ports published to 127.0.0.1;
+# API + Worker run on the host so a debugger can attach. scripts/dev/run_local.sh
+# loads .env and redirects every service connection to localhost.
+#
+# Typical local-debug flow:
+#   make dev-sync          # create/sync the backend virtualenv
+#   make dev-infra         # start infra containers (postgres/redis/minio/milvus/neo4j/etcd/sandbox)
+#   make dev-init          # prepare runtime dirs + workspace dirs from DB
+#   make dev-api           # terminal 1: API on http://127.0.0.1:5050 (--reload)
+#   make dev-worker        # terminal 2: ARQ worker
+#   make pycharm-env       # print env vars for a PyCharm Run/Debug Configuration
+#   make dev-down          # stop infra containers (Ctrl+C the local api/worker first)
+
+dev-sync:
+	cd backend && UV_PYTHON=$(BACKEND_PYTHON) uv sync
+
+dev-infra:
+	@if [ ! -f .env ]; then \
+		echo "Error: .env file not found. Please create it from .env.template"; \
+		exit 1; \
+	fi
+	docker compose up -d postgres redis minio milvus graph etcd sandbox-provisioner storage-migrator
+
+dev-infra-lite:
+	@if [ ! -f .env ]; then \
+		echo "Error: .env file not found. Please create it from .env.template"; \
+		exit 1; \
+	fi
+	LITE_MODE=true docker compose up -d postgres redis minio sandbox-provisioner storage-migrator
+
+dev-init:
+	@if [ ! -f .env ]; then \
+		echo "Error: .env file not found. Please create it from .env.template"; \
+		exit 1; \
+	fi
+	bash scripts/dev/run_local.sh exec bash scripts/dev/init_dev.sh
+
+dev-seed:
+	@if [ ! -f .env ]; then \
+		echo "Error: .env file not found. Please create it from .env.template"; \
+		exit 1; \
+	fi
+	cd backend && ../scripts/dev/run_local.sh exec uv run --no-sync python scripts/seed_initial_users.py
+
+dev-api:
+	@if [ ! -f .env ]; then \
+		echo "Error: .env file not found. Please create it from .env.template"; \
+		exit 1; \
+	fi
+	cd backend && ../scripts/dev/run_local.sh exec uv run uvicorn server.main:app --host 127.0.0.1 --port 5050 --reload --reload-dir server --reload-dir package --timeout-graceful-shutdown 5
+
+dev-worker:
+	@if [ ! -f .env ]; then \
+		echo "Error: .env file not found. Please create it from .env.template"; \
+		exit 1; \
+	fi
+	cd backend && ../scripts/dev/run_local.sh exec uv run python -m arq server.worker_main.WorkerSettings
+
+dev-down:
+	docker compose down
+
+pycharm-env:
+	@if [ ! -f .env ]; then \
+		echo "Error: .env file not found. Please create it from .env.template"; \
+		exit 1; \
+	fi
+	@echo "=================================================================="
+	@echo " PyCharm Run/Debug Configuration (Backend API)"
+	@echo "=================================================================="
+	@echo " Module name:        uvicorn"
+	@echo " Parameters:         server.main:app --host 127.0.0.1 --port 5050"
+	@echo " Working directory:  $$(pwd)/backend"
+	@echo " Python interpreter: $$(pwd)/backend/.venv/bin/python"
+	@echo " (uncheck 'Run with Python Console'; drop --reload to hit breakpoints)"
+	@echo "------------------------------------------------------------------"
+	@echo " Environment variables (copy the block below into the field):"
+	@echo ""
+	@bash scripts/dev/run_local.sh print-env
+	@echo ""
+	@echo " Worker config: module 'arq', parameters:"
+	@echo "   -m arq server.worker_main.WorkerSettings"
+	@echo "=================================================================="
 
 ######################
 # LINTING AND FORMATTING
