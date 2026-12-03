@@ -9,7 +9,7 @@ export default defineConfig({
   description: "AAP 是一个可私有部署的多租户知识智能体平台，统一 RAG、知识图谱、LangGraph 多智能体、MCP/Skills、沙盒与权限管理。",
   base: '/AAP/',
   sitemap: {
-    hostname: 'https://xerrors.github.io/AAP/'
+    hostname: 'https://bylgithubs.github.io/AAP/'
   },
   head: [
     ['link', { rel: 'icon', href: '/AAP/favicon.svg' }],
@@ -19,13 +19,9 @@ export default defineConfig({
     ['meta', { property: 'og:site_name', content: 'AAP' }],
     ['meta', { property: 'og:title', content: 'AAP · 可私有部署的多租户知识智能体平台' }],
     ['meta', { property: 'og:description', content: '将 RAG、知识图谱、多智能体执行、MCP/Skills、沙盒与权限管理放进同一个工作台。' }],
-    ['meta', { property: 'og:image', content: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/posts/2026/08/20260818-151118-mac-1787037059154-8c08f48c.png' }],
-    ['meta', { property: 'og:image:width', content: '1280' }],
-    ['meta', { property: 'og:image:height', content: '640' }],
-    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+    ['meta', { name: 'twitter:card', content: 'summary' }],
     ['meta', { name: 'twitter:title', content: 'AAP · Self-hosted knowledge agent platform' }],
-    ['meta', { name: 'twitter:description', content: 'RAG, knowledge graphs, multi-agent execution, MCP/Skills, sandboxed artifacts, and access control in one workspace.' }],
-    ['meta', { name: 'twitter:image', content: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/posts/2026/08/20260818-151118-mac-1787037059154-8c08f48c.png' }]
+    ['meta', { name: 'twitter:description', content: 'RAG, knowledge graphs, multi-agent execution, MCP/Skills, sandboxed artifacts, and access control in one workspace.' }]
   ],
   ignoreDeadLinks: [
     /localhost/

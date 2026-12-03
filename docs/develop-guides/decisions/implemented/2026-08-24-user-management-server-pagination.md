@@ -31,7 +31,7 @@ Owner：backend/package/aap/repositories/user_repository.py
 - `docker compose exec api pytest test/integration/api/test_auth_router.py::test_admin_user_page_filters_before_pagination_and_excludes_deleted test/integration/api/test_auth_router.py::test_admin_can_create_and_delete_user`：2 passed。
 - `docker compose exec api pytest test/integration/api/test_auth_router.py::test_admin_user_page_filters_before_pagination_and_excludes_deleted test/integration/api/test_auth_router.py::test_admin_can_create_and_delete_user test/integration/api/test_auth_router.py::test_department_admin_is_limited_to_own_department_users`：3 passed；同时证明普通管理员传入其他部门 ID 也不能扩大可见范围。
 - 真实 HTTP 探针创建 25 个临时用户，接口返回第一页 20 条、第二页 5 条、两页 `total=25`；探针结束后通过正常删除接口清理，查询总数回到 0。
-- 浏览器实际设置页首次请求 `offset=0&limit=20`，第二页请求 `offset=20&limit=20`；搜索“张文杰”时重置为 `offset=0` 并由服务端返回 1 条；切换到 50 条/页时请求变为 `offset=0&limit=50`。Console 为 0 warning，截图为 `/tmp/user-management-server-pagination.png`。
+- 浏览器实际设置页首次请求 `offset=0&limit=20`，第二页请求 `offset=20&limit=20`；搜索“张文杰”时重置为 `offset=0` 并由服务端返回 1 条；切换到 50 条/页时请求变为 `offset=0&limit=50`。Console 为 0 warning。
 - 前端全量 Node 测试：92 passed；`pnpm run lint:check` 与 `pnpm run build` 通过。
 - 后端非 slow unit：1549 passed。
 - 合并运行认证、Dashboard 与部门 API integration 时 24 项产品断言均通过，但 3 个既有认证测试在 fixture teardown 中使用已经锁定或删除的 token 清理会话而报错；分页定向 integration 和真实 HTTP 证据不受影响。

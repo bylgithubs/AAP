@@ -91,7 +91,7 @@ const fetchGithubStars = async () => {
   try {
     isLoadingStars.value = true
     // 公共API，可以直接使用fetch
-    const response = await fetch('https://api.github.com/repos/xerrors/AAP')
+    const response = await fetch('https://api.github.com/repos/bylgithubs/AAP')
     const data = await response.json()
     githubStars.value = data.stargazers_count
   } catch (error) {

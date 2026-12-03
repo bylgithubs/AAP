@@ -1136,7 +1136,7 @@ const getAuthHeaders = () => {
 
 const openDocLink = () => {
   window.open(
-    'https://xerrors.github.io/AAP/advanced/document-processing.html',
+    'https://bylgithubs.github.io/AAP/advanced/document-processing.html',
     '_blank',
     'noopener'
   )

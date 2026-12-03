@@ -26,7 +26,7 @@ outputs 在 Sandbox 重建、父子 Agent 与并发 Run 中也缺少明确的恢
 - 用户级 `/home/gem/user-data` 和按 uid 汇总的授权 Skills 只读投影通过显式 UserWorkspace 与 Skill
   projection 挂载进入 Sandbox；当前 Skill source/projection 边界由
   [共享 Skill 持久源与个人 UserWorkspace 边界](2026-08-18-skill-source-convergence.md)拥有。API/worker 与
-  provisioner 不共享 shipping `saves` 数据根；`storage-migrator` 的 v0.7.1 legacy mount 属于一次性升级边界。
+  provisioner 不共享 shipping `saves` 数据根；`storage-migrator` 的 上一发布版 legacy mount 属于一次性升级边界。
 
 ## 替代方案
 

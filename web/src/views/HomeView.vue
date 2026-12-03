@@ -187,7 +187,7 @@ import { ArrowRight, BookText } from '@lucide/vue'
 const router = useRouter()
 const userStore = useUserStore()
 const infoStore = useInfoStore()
-const docsUrl = 'https://xerrors.github.io/AAP/'
+const docsUrl = 'https://bylgithubs.github.io/AAP/'
 
 // 加载状态
 const isLoading = ref(true)

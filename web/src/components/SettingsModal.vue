@@ -110,7 +110,7 @@
           >
             <img
               class="star-card-link-image"
-              src="https://img.shields.io/github/stars/xerrors/AAP?label=AAP&style=social"
+              src="https://img.shields.io/github/stars/bylgithubs/AAP?label=AAP&style=social"
               alt="GitHub stars for AAP"
             />
             <ExternalLink :size="13" />

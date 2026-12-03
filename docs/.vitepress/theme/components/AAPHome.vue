@@ -3,7 +3,6 @@ import { ref, computed } from 'vue'
 import { withBase } from 'vitepress'
 
 const GITHUB = 'https://gitee.com/bylgitees/AAP'
-const DEMO = 'https://www.bilibili.com/video/BV1TZEx6NEit/'
 
 // 使用稳定、可直接验证的能力标签，避免首页数据随版本漂移。
 const stats = [
@@ -18,9 +17,8 @@ const capabilities = [
   {
     icon: 'box', span: true,
     title: '沙盒文件系统',
-    desc: 'Agent 在当前 Project Workdir 中读写文件，产物自动落盘；Viewer 与交付物入口可以读取同一份持久文件，并支持文本、图片、PDF、HTML 预览与下载。',
-    tags: ['预览', '下载', 'Artifacts 产物'],
-    shot: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260604203704426.png'
+    desc: 'Agent 在当前 Project Workdir 中读写文件，产物自动落盘；Viewer 与交付物入口可以读取同一份持久文件，并支持文本、PDF、HTML 预览与下载。',
+    tags: ['预览', '下载', 'Artifacts 产物']
   },
   {
     icon: 'sparkles',
@@ -60,53 +58,42 @@ const capabilities = [
   }
 ]
 
-// 知识引擎：可切换的能力 tab，右侧媒体随选中项切换
+// 知识引擎：可切换的能力 tab，右侧展示对应要点
 const engineTabs = [
   {
     key: 'parse', icon: 'scan', title: '多格式解析',
     desc: 'MinerU、PaddleX、RapidOCR 统一解析 PDF、Office、图片等为结构化 Markdown。',
-    shot: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260605205221908.png'
+    points: ['统一解析管道', '表格与版面识别', '输出结构化 Markdown']
   },
   {
     key: 'retrieval', icon: 'database', title: 'Agentic RAG',
     desc: '智能体自主决定检索时机与查询，多轮向量检索 + Rerank，回答带可溯源引用。',
-    shot: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260604205342546.png'
+    points: ['自主检索时机', '向量检索 + Rerank', '可溯源引用']
   },
   {
     key: 'graph', icon: 'share', title: '知识图谱',
     desc: '抽取实体与关系构建知识图谱，子图检索参与增强，并支持可视化探索。',
-    shot: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260604204056298.png'
+    points: ['实体关系抽取', '子图检索增强', '可视化探索']
   },
   {
     key: 'eval', icon: 'chart', title: '检索评估',
     desc: '内置检索质量评估，支持命名运行与指标对比，量化召回与回答效果。',
-    shot: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260604210111977.png'
+    points: ['命名评估运行', '指标对比', '量化召回与回答']
   },
   {
     key: 'sources', icon: 'plug', title: '多知识源接入',
     desc: '支持 Dify、Notion 等外部只读知识源接入，统一检索与引用。',
-    shot: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260604205611168.png'
+    points: ['外部只读知识源', '统一检索', '统一引用']
   }
 ]
 const activeEngine = ref(0)
 const currentEngine = computed(() => engineTabs[activeEngine.value])
 
-// 模型供应商墙（横向跑马灯，两行错位反向滚动）
-const ICON_BASE = 'https://registry.npmmirror.com/@lobehub/icons-static-svg/latest/files/icons'
+// 模型供应商墙（横向跑马灯，两行错位反向滚动，纯文本）
 const providers = [
-  { name: 'OpenAI', icon: `${ICON_BASE}/openai.svg` },
-  { name: 'DeepSeek', icon: `${ICON_BASE}/deepseek-color.svg` },
-  { name: '通义千问', icon: `${ICON_BASE}/bailian-color.svg` },
-  { name: '智谱 AI', icon: `${ICON_BASE}/zhipu-color.svg` },
-  { name: 'Moonshot', icon: `${ICON_BASE}/moonshot.svg` },
-  { name: 'MiniMax', icon: `${ICON_BASE}/minimax-color.svg` },
-  { name: 'SiliconFlow', icon: `${ICON_BASE}/siliconcloud-color.svg` },
-  { name: 'OpenRouter', icon: `${ICON_BASE}/openrouter.svg` },
-  { name: 'ModelScope', icon: `${ICON_BASE}/modelscope-color.svg` },
-  { name: 'OpenCode', icon: `${ICON_BASE}/opencode.svg` },
-  { name: '小米 MiMo', icon: `${ICON_BASE}/xiaomimimo.svg` }
+  'OpenAI', 'DeepSeek', '通义千问', '智谱 AI', 'Moonshot', 'MiniMax',
+  'SiliconFlow', 'OpenRouter', 'ModelScope', 'OpenCode', '小米 MiMo'
 ]
-// 第二行换个起始顺序以形成错位；每行内容复制一份用于无缝循环
 const providersTop = [...providers, ...providers]
 const providersBottom = (() => {
   const rotated = [...providers.slice(5), ...providers.slice(0, 5)]
@@ -121,27 +108,27 @@ const steps = [
   { n: '04', title: '交付产物', desc: '返回带引用来源的回答，并以可预览、可下载的产物卡片交付结果。' }
 ]
 
-// 产品截图一览
-const shots = [
+// 产品能力一览（文本卡片，替代截图）
+const surfaces = [
   {
     title: '对话工作台',
-    desc: '统一完成智能体对话、知识引用与产物交付',
-    image: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260326125852369.png'
+    desc: '统一完成智能体对话、知识引用与产物交付。',
+    points: ['多轮对话与流式输出', '知识来源引用', '任务状态与人工审批', '产物预览与下载']
   },
   {
     title: '智能体配置',
-    desc: '挂载 Skills、MCP、子智能体与中间件',
-    image: 'https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260326130528866.png'
+    desc: '挂载 Skills、MCP、子智能体与中间件。',
+    points: ['Agent 配置面板', '工具与中间件编排', 'SubAgents 协作', '运行参数与模型选择']
   },
   {
     title: '知识图谱',
-    desc: '构建、检索并可视化实体关系与子图',
-    image: 'https://github.com/user-attachments/assets/fc46a14b-16fb-47ea-84a0-148a451f3012'
+    desc: '构建、检索并可视化实体关系与子图。',
+    points: ['实体关系抽取', '子图检索增强', '节点详情浏览', '文件元数据导图']
   },
   {
     title: '组织权限',
-    desc: '按用户和部门管理知识与平台能力',
-    image: 'https://github.com/user-attachments/assets/13bd22ea-ddde-4262-8c29-69fb948bce44'
+    desc: '按用户和部门管理知识与平台能力。',
+    points: ['多租户隔离', '用户与部门权限', '知识库共享档位', 'API Key 与审计']
   }
 ]
 
@@ -192,7 +179,6 @@ const icons = {
   scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/>',
   shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
   key: '<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>',
-  rocket: '<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
   chart: '<path d="M3 3v18h18"/><path d="M7 16v-5"/><path d="M12 16V8"/><path d="M17 16v-3"/>'
 }
 
@@ -235,18 +221,24 @@ const vReveal = {
           </p>
           <div class="yx-hero__actions">
             <a class="yx-btn yx-btn--primary" :href="withBase('/intro/quick-start')">开始部署</a>
-            <a class="yx-btn yx-btn--ghost" :href="GITHUB" target="_blank" rel="noreferrer">查看 GitHub</a>
-            <a class="yx-btn yx-btn--text" :href="DEMO" target="_blank" rel="noreferrer">观看演示 →</a>
+            <a class="yx-btn yx-btn--ghost" :href="GITHUB" target="_blank" rel="noreferrer">查看仓库</a>
+            <a class="yx-btn yx-btn--text" :href="withBase('/intro/project-overview')">了解项目 →</a>
           </div>
         </div>
         <div class="yx-hero__shot">
-          <img
-            class="yx-hero__img"
-            src="https://xerrors.oss-cn-shanghai.aliyuncs.com/github/image-20260608002434299.png"
-            alt="AI Agent Platform 产品界面预览"
-            loading="eager"
-            fetchpriority="high"
-          />
+          <div class="yx-terminal" role="img" aria-label="AAP 本地启动命令预览">
+            <div class="yx-terminal__bar"><span></span><span></span><span></span></div>
+            <pre class="yx-terminal__body"><code><span class="yx-c-cmt"># 克隆并初始化</span>
+<span class="yx-c-prompt">$</span> git clone --depth 1 https://gitee.com/bylgitees/AAP.git
+<span class="yx-c-prompt">$</span> cd AAP && ./scripts/init.sh
+<span class="yx-c-cmt"># 启动完整开发环境</span>
+<span class="yx-c-prompt">$</span> docker compose up --build -d
+<span class="yx-c-cmt"># 就绪检查</span>
+<span class="yx-c-prompt">$</span> curl --fail http://localhost:5050/api/system/ready
+<span class="yx-c-ok">{"status":"ready"}</span>
+<span class="yx-c-cmt"># 浏览器访问</span>
+<span class="yx-c-prompt">$</span> open http://localhost:5173</code></pre>
+          </div>
         </div>
       </div>
     </section>
@@ -285,7 +277,6 @@ const vReveal = {
             <div class="yx-cap__tags">
               <span v-for="t in cap.tags" :key="t" class="yx-tag">{{ t }}</span>
             </div>
-            <img v-if="cap.shot" class="yx-cap__shot-img" :src="cap.shot" :alt="cap.title" loading="lazy" />
           </article>
         </div>
       </div>
@@ -316,27 +307,20 @@ const vReveal = {
           </ul>
         </div>
         <div v-reveal class="yx-split__media">
-          <div class="yx-engine-media">
-            <Transition name="yx-fade" mode="out-in">
-              <img
-                v-if="currentEngine.shot"
-                :key="currentEngine.key"
-                class="yx-engine-frame"
-                :src="currentEngine.shot"
-                :alt="currentEngine.title"
-                loading="lazy"
-              />
-              <div
-                v-else
-                :key="currentEngine.key"
-                class="yx-engine-frame yx-engine-ph"
-                role="img"
-                :aria-label="currentEngine.title + ' 预览'"
-              >
-                <span>{{ currentEngine.title }} · 预览</span>
+          <Transition name="yx-fade" mode="out-in">
+            <div :key="currentEngine.key" class="yx-engine-card">
+              <div class="yx-engine-card__title">
+                <span class="yx-engine-card__ic" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" v-html="icons[currentEngine.icon]" />
+                </span>
+                <strong>{{ currentEngine.title }}</strong>
               </div>
-            </Transition>
-          </div>
+              <p class="yx-engine-card__desc">{{ currentEngine.desc }}</p>
+              <ul class="yx-engine-card__points">
+                <li v-for="p in currentEngine.points" :key="p">{{ p }}</li>
+              </ul>
+            </div>
+          </Transition>
         </div>
       </div>
     </section>
@@ -353,16 +337,14 @@ const vReveal = {
           <div class="yx-marquee__row">
             <div class="yx-marquee__track">
               <div v-for="(p, i) in providersTop" :key="'t' + i" class="yx-mq-item">
-                <img :src="p.icon" :alt="p.name" loading="lazy" />
-                <span>{{ p.name }}</span>
+                <span>{{ p }}</span>
               </div>
             </div>
           </div>
           <div class="yx-marquee__row yx-marquee__row--rev">
             <div class="yx-marquee__track">
               <div v-for="(p, i) in providersBottom" :key="'b' + i" class="yx-mq-item">
-                <img :src="p.icon" :alt="p.name" loading="lazy" />
-                <span>{{ p.name }}</span>
+                <span>{{ p }}</span>
               </div>
             </div>
           </div>
@@ -396,13 +378,13 @@ const vReveal = {
           <h2 class="yx-head__title">一个工作台，覆盖全流程</h2>
         </header>
         <div class="yx-shots">
-          <figure v-for="sh in shots" :key="sh.title" v-reveal class="yx-shot">
-            <img :src="sh.image" :alt="sh.title" loading="lazy" />
-            <figcaption>
-              <strong>{{ sh.title }}</strong>
-              <span>{{ sh.desc }}</span>
-            </figcaption>
-          </figure>
+          <article v-for="s in surfaces" :key="s.title" v-reveal class="yx-shot">
+            <h3>{{ s.title }}</h3>
+            <p class="yx-shot__desc">{{ s.desc }}</p>
+            <ul class="yx-shot__points">
+              <li v-for="p in s.points" :key="p">{{ p }}</li>
+            </ul>
+          </article>
         </div>
       </div>
     </section>
@@ -469,7 +451,7 @@ const vReveal = {
         </header>
         <div v-reveal class="yx-quick">
           <pre class="yx-code"><code><span class="yx-c-cmt"># 1. 克隆并初始化</span>
-git clone --branch v0.7.2 --depth 1 https://gitee.com/bylgitees/AAP.git
+git clone --depth 1 https://gitee.com/bylgitees/AAP.git
 cd AAP && ./scripts/init.sh
 
 <span class="yx-c-cmt"># 2. 使用 Docker 启动</span>
@@ -482,16 +464,14 @@ open http://localhost:5173</code></pre>
       </div>
     </section>
 
-    <!-- ===== 贡献者 & 致谢 ===== -->
+    <!-- ===== 社区 & 致谢 ===== -->
     <section class="yx-section yx-section--soft">
       <div class="yx-container yx-center">
         <header v-reveal class="yx-head">
           <span class="yx-head__eyebrow">社区</span>
           <h2 class="yx-head__title">由开源社区共同构建</h2>
         </header>
-        <a v-reveal :href="GITHUB + '/graphs/contributors'" target="_blank" rel="noreferrer" class="yx-contrib">
-          <img src="https://contrib.rocks/image?repo=xerrors/AAP&max=60&columns=12" alt="AAP 贡献者头像墙" loading="lazy" />
-        </a>
+        <a v-reveal class="yx-contrib" :href="GITHUB + '/graphs/contributors'" target="_blank" rel="noreferrer">在仓库贡献者页面查看贡献者 →</a>
         <p v-reveal class="yx-credits">
           站在巨人的肩上 ——
           <template v-for="(c, i) in credits" :key="c.name">
@@ -508,7 +488,7 @@ open http://localhost:5173</code></pre>
         <p>从 LITE 模式快速体验，再按需启用完整知识库与知识图谱能力。</p>
         <div class="yx-hero__actions yx-cta__actions">
           <a class="yx-btn yx-btn--primary" :href="withBase('/intro/quick-start')">快速开始</a>
-          <a class="yx-btn yx-btn--ghost" :href="GITHUB" target="_blank" rel="noreferrer">前往 GitHub ★</a>
+          <a class="yx-btn yx-btn--ghost" :href="GITHUB" target="_blank" rel="noreferrer">前往仓库 ★</a>
         </div>
       </div>
     </section>
@@ -626,26 +606,30 @@ open http://localhost:5173</code></pre>
 .yx-btn--text:hover { color: var(--yx-brand); }
 
 .yx-hero__shot { margin-top: 0; }
-.yx-hero__img {
-  display: block; width: 100%; border-radius: 16px;
+
+/* 终端预览卡片（纯文本，无图片） */
+.yx-terminal {
+  border-radius: 16px; overflow: hidden;
   border: 1px solid var(--vp-c-divider);
+  background: #1b1b1f; color: #e6e6e6;
   box-shadow: 0 28px 72px rgba(2, 57, 68, .18);
 }
-
-/* 占位图 */
-.yx-placeholder {
-  aspect-ratio: 16 / 9; width: 100%;
-  display: flex; align-items: center; justify-content: center;
-  border: 1px dashed var(--vp-c-divider); border-radius: 14px;
-  background:
-    linear-gradient(var(--vp-c-bg-soft), var(--vp-c-bg-soft)) padding-box,
-    var(--vp-c-bg);
-  color: var(--vp-c-text-3); font-size: 14px; letter-spacing: .02em;
+.yx-terminal__bar {
+  display: flex; gap: 8px; padding: 12px 16px;
+  background: #26262b; border-bottom: 1px solid #333;
 }
-.yx-placeholder--hero {
-  border-style: solid;
-  box-shadow: 0 24px 60px -28px rgba(0, 0, 0, .25);
+.yx-terminal__bar span { width: 12px; height: 12px; border-radius: 50%; background: #444; }
+.yx-terminal__bar span:nth-child(1) { background: #ff5f57; }
+.yx-terminal__bar span:nth-child(2) { background: #febc2e; }
+.yx-terminal__bar span:nth-child(3) { background: #28c840; }
+.yx-terminal__body {
+  margin: 0; padding: 20px; overflow-x: auto;
+  font-size: 13.5px; line-height: 1.85;
+  font-family: var(--vp-font-family-mono);
 }
+.yx-c-cmt { color: #6a9955; }
+.yx-c-prompt { color: var(--yx-lime); margin-right: 6px; }
+.yx-c-ok { color: #4ec9b0; }
 
 /* ===== 数据条 ===== */
 .yx-stats { border-top: 1px solid var(--vp-c-divider); border-bottom: 1px solid var(--vp-c-divider); }
@@ -685,10 +669,6 @@ open http://localhost:5173</code></pre>
   background: var(--vp-c-bg-soft); border: 1px solid var(--vp-c-divider);
   color: var(--vp-c-text-2);
 }
-.yx-cap__shot-img {
-  display: block; width: 100%; margin-top: 20px;
-  border-radius: 12px; border: 1px solid var(--vp-c-divider);
-}
 
 /* ===== Split（知识引擎）===== */
 .yx-split { display: grid; grid-template-columns: 0.82fr 1.18fr; gap: 48px; align-items: start; }
@@ -723,22 +703,40 @@ open http://localhost:5173</code></pre>
 }
 .yx-tab--active .yx-tab__desc p { margin-top: 4px; }
 
-/* 知识引擎媒体区（4:3，随 tab 切换） */
-.yx-engine-media {
-  position: relative; width: 100%; aspect-ratio: 4 / 3; margin-top: 40px;
-  border-radius: 14px; overflow: hidden; border: 1px solid var(--vp-c-divider);
+/* 知识引擎右侧文本卡片 */
+.yx-split__media { margin-top: 40px; }
+.yx-engine-card {
+  border: 1px solid var(--vp-c-divider); border-radius: 14px;
+  background: var(--vp-c-bg); padding: 28px;
 }
-.yx-engine-frame { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-img.yx-engine-frame { object-fit: cover; }
-.yx-engine-ph {
-  display: flex; align-items: center; justify-content: center;
-  background: var(--vp-c-bg-soft); color: var(--vp-c-text-3);
-  font-size: 14px; letter-spacing: .02em;
+.yx-engine-card__title {
+  display: flex; align-items: center; gap: 12px;
+  font-size: 18px; margin-bottom: 12px;
+}
+.yx-engine-card__ic {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 38px; height: 38px; border-radius: 10px;
+  background: var(--yx-brand-soft); color: var(--yx-brand);
+}
+.yx-engine-card__ic svg { width: 20px; height: 20px; }
+.yx-engine-card__desc { margin: 0; color: var(--vp-c-text-2); font-size: 14.5px; }
+.yx-engine-card__points {
+  list-style: none; margin: 18px 0 0; padding: 0;
+  display: grid; gap: 10px;
+}
+.yx-engine-card__points li {
+  position: relative; padding-left: 22px;
+  color: var(--vp-c-text-1); font-size: 14.5px;
+}
+.yx-engine-card__points li::before {
+  content: ''; position: absolute; left: 0; top: 9px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--yx-lime);
 }
 .yx-fade-enter-active, .yx-fade-leave-active { transition: opacity .25s ease; }
 .yx-fade-enter-from, .yx-fade-leave-to { opacity: 0; }
 
-/* ===== 模型供应商墙（跑马灯）===== */
+/* ===== 模型供应商墙（跑马灯，纯文本）===== */
 .yx-marquee {
   display: flex; flex-direction: column; gap: 18px;
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
@@ -753,12 +751,11 @@ img.yx-engine-frame { object-fit: cover; }
 .yx-marquee__row--rev .yx-marquee__track { animation-direction: reverse; }
 .yx-marquee:hover .yx-marquee__track { animation-play-state: paused; }
 .yx-mq-item {
-  display: flex; align-items: center; gap: 10px; flex: none;
+  display: flex; align-items: center; flex: none;
   padding: 10px 20px; border-radius: 999px;
   border: 1px solid var(--vp-c-divider); background: var(--vp-c-bg);
   white-space: nowrap;
 }
-.yx-mq-item img { width: 24px; height: 24px; object-fit: contain; flex: none; }
 .yx-mq-item span { font-weight: 600; font-size: 15px; color: var(--vp-c-text-1); }
 @keyframes yxMarquee {
   from { transform: translateX(0); }
@@ -776,16 +773,28 @@ img.yx-engine-frame { object-fit: cover; }
   color: var(--vp-c-text-3); font-size: 18px; z-index: 1;
 }
 
-/* ===== 产品一览 ===== */
+/* ===== 产品一览（文本卡片）===== */
 .yx-shots { display: grid; grid-template-columns: repeat(2, 1fr); gap: 32px; }
-.yx-shot { margin: 0; }
-.yx-shot > img {
-  display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover;
-  border-radius: 14px; border: 1px solid var(--vp-c-divider); background: var(--vp-c-bg-soft);
+.yx-shot {
+  border: 1px solid var(--vp-c-divider); border-radius: 16px;
+  background: var(--vp-c-bg); padding: 28px;
+  transition: transform .2s ease, border-color .2s ease;
 }
-.yx-shot figcaption { margin-top: 14px; }
-.yx-shot figcaption strong { font-size: 16px; }
-.yx-shot figcaption span { display: block; color: var(--vp-c-text-2); font-size: 14px; margin-top: 2px; }
+.yx-shot:hover { transform: translateY(-3px); border-color: var(--yx-brand); }
+.yx-shot h3 { font-size: 18px; font-weight: 700; margin: 0 0 8px; }
+.yx-shot__desc { margin: 0; color: var(--vp-c-text-2); font-size: 14.5px; }
+.yx-shot__points {
+  list-style: none; margin: 18px 0 0; padding: 0;
+  display: grid; gap: 8px;
+}
+.yx-shot__points li {
+  position: relative; padding-left: 20px;
+  color: var(--vp-c-text-1); font-size: 14px;
+}
+.yx-shot__points li::before {
+  content: '·'; position: absolute; left: 6px; top: -2px;
+  font-size: 20px; color: var(--yx-brand); font-weight: 700;
+}
 
 /* ===== 三卡（企业级 / 场景）===== */
 .yx-cards3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--yx-gap); }
@@ -820,12 +829,14 @@ img.yx-engine-frame { object-fit: cover; }
   font-family: var(--vp-font-family-mono);
   color: #e6e6e6;
 }
-.yx-c-cmt { color: #6a9955; }
 .yx-quick__tip { margin: 18px 0 0; text-align: center; color: var(--vp-c-text-2); font-size: 14px; }
 
 /* ===== 社区 ===== */
-.yx-contrib { display: block; max-width: 720px; margin: 0 auto; }
-.yx-contrib img { width: 100%; border-radius: 12px; }
+.yx-contrib {
+  display: inline-block; margin: 8px 0 0;
+  color: var(--yx-brand); font-weight: 600; text-decoration: none;
+}
+.yx-contrib:hover { text-decoration: underline; }
 .yx-credits { margin: 32px 0 0; color: var(--vp-c-text-2); font-size: 14.5px; }
 .yx-credits a { color: var(--yx-brand); text-decoration: none; }
 .yx-credits a:hover { text-decoration: underline; }
@@ -868,7 +879,7 @@ img.yx-engine-frame { object-fit: cover; }
 }
 @media (prefers-reduced-motion: reduce) {
   .reveal { opacity: 1; transform: none; transition: none; }
-  .yx-btn:hover, .yx-cap:hover, .yx-card:hover, .yx-provider:hover { transform: none; }
+  .yx-btn:hover, .yx-cap:hover, .yx-card:hover, .yx-shot:hover { transform: none; }
   .yx-orb, .yx-marquee__track { animation: none; }
 }
 </style>

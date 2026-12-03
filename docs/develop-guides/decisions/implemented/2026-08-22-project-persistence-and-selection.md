@@ -14,7 +14,7 @@ Owner：backend/package/aap/services/project_service.py
 
 `managed` Project 由服务端分配并在数据库提交后物化 `projects/<project-id>`；`linked` Project 绑定当前 uid UserWorkspace 下用户选择的已有目录，不复制、移动、创建或接管目录内容。仅 Workspace 根、文件、symlink、路径穿越、宿主机/容器路径和其他用户目录被拒绝；`agents/`、`projects/` 及已被其他 Project 绑定的目录都允许选择。Project ID 是业务身份，Workdir 路径不是唯一键。
 
-所有 Conversation 只绑定不可变 `project_id`，并通过非空列与 `(project_id, uid)` 复合外键拒绝缺失或跨用户绑定；Conversation 不保存 `workdir_path`。v0.7.1 发布 schema 尚无该路径列，因此一次性迁移直接为每个顶层 Conversation 创建 implicit managed Project，SubAgent Conversation 继承父 Conversation 的 Project，不保留当前开发分支曾引入的 path-only 中间态。统一 resolver 始终从 Project 读取 Workdir。AgentRun 不保存 `project_id`；Resume 使用原 Conversation，SubAgent Conversation 继承父 Conversation 的绑定。
+所有 Conversation 只绑定不可变 `project_id`，并通过非空列与 `(project_id, uid)` 复合外键拒绝缺失或跨用户绑定；Conversation 不保存 `workdir_path`。上一发布版 发布 schema 尚无该路径列，因此一次性迁移直接为每个顶层 Conversation 创建 implicit managed Project，SubAgent Conversation 继承父 Conversation 的 Project，不保留当前开发分支曾引入的 path-only 中间态。统一 resolver 始终从 Project 读取 Workdir。AgentRun 不保存 `project_id`；Resume 使用原 Conversation，SubAgent Conversation 继承父 Conversation 的绑定。
 
 新建对话草稿态提供“自动创建新项目”、选择已有 Project、新建 Project和添加历史项目。默认项在首次发送时创建 implicit managed Project；用户显式打开“新建 Project”时必须从 Workspace 选择一个目录并创建 selectable linked Project，不再暴露 managed/linked 模式选项。除 Workspace 根目录外的任意已有目录都可选择，也可在统一 Workspace 选择器中即时新建目录。“添加历史项目”只把所选 Conversation 的统一解析 Workdir 预填到同一个新建表单，不创建、不修改 Conversation，也不使用对话标题作为 Project 名称；用户命名并确认后仍调用普通 Project 创建接口。项目选择只在 Conversation 创建前出现，已有 Conversation 不可改绑。Project 的重命名、软删除和侧边栏分组由 [Project 对话分组与生命周期管理](./2026-08-30-project-conversation-sidebar-management.md) 继续拥有；GC、多 Workdir、ACL 和跨用户共享不属于当前范围。
 
@@ -57,6 +57,6 @@ Owner：backend/package/aap/services/project_service.py
 
 ## 风险
 
-linked 目录可能在 Project 外被删除、改名或替换；运行时必须报告“项目目录不可用”，不能静默创建同名目录或降级到 managed Workdir。数据库事务与 POSIX 创建不是原子的，managed Project 需要幂等请求和提交后物化恢复。v0.7.1 迁移必须在同一数据库事务中创建 Project 并绑定全部 Conversation，避免产生无 Project 的可运行行。当前 Sandbox 可读取同 uid 整个 UserWorkspace，Project 不构成同一用户内部的强文件隔离边界。
+linked 目录可能在 Project 外被删除、改名或替换；运行时必须报告“项目目录不可用”，不能静默创建同名目录或降级到 managed Workdir。数据库事务与 POSIX 创建不是原子的，managed Project 需要幂等请求和提交后物化恢复。上一发布版 迁移必须在同一数据库事务中创建 Project 并绑定全部 Conversation，避免产生无 Project 的可运行行。当前 Sandbox 可读取同 uid 整个 UserWorkspace，Project 不构成同一用户内部的强文件隔离边界。
 
 完整 Project integration pytest 因共享测试环境中三条既有 queued request 在 fixture setup 阶段阻断，未进入本功能测试体；独立真实 HTTP/PostgreSQL/POSIX 探针提供了当前直接证据。Ruff 不存在于当前 API 镜像，`uvx` 临时下载超时；Python 相关完整 unit、工程信任 gate、前端 lint/build 和 `git diff --check` 已通过。

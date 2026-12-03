@@ -11,7 +11,7 @@ Owner：backend/package/aap/services/workdir_service.py
 
 个人 Skill 继续遵循[Skill source convergence](../implemented/2026-08-18-skill-source-convergence.md)：个人 Skill 属于 UserWorkspace，共享 Skill 仍由只读 projection 提供。
 
-发布版升级边界由 [v0.7.1 存储迁移](2026-08-20-v071-storage-migration-boundary.md) 独立拥有。
+发布版升级边界由 [存储迁移边界](2026-08-20-storage-migration-boundary.md) 独立拥有。
 
 ## 问题
 
@@ -117,9 +117,9 @@ Conversation 的附件 JSON 只保存文件 ID、文件名、MIME、大小、状
 
 `storage-migrator` 收敛为一次性旧布局迁移 Owner，而不是正常启动链路中的 Workdir materialization Owner：
 
-- 升级基线是 v0.7.1 的发布状态；每个历史顶层 Conversation 获得 implicit Project 和确定性派生的 canonical `projects/<uuid>`，子线程继承 owner Project，即使没有旧文件也创建目标 Workdir；
-- v0.7.1 thread `uploads/outputs` 导入对应 Workdir，持久化的 `/home/gem/user-data/workspace/...` 改写为 `/home/gem/user-data/...`，旧顶层 `uploads/outputs` 路径改写到当前 Workdir；
-- v0.7.1 `base.toml` 与共享 Skill 在同一停机迁移中切换到当前 PostgreSQL 和 Skill source Owner；
+- 升级基线是 上一发布版 的发布状态；每个历史顶层 Conversation 获得 implicit Project 和确定性派生的 canonical `projects/<uuid>`，子线程继承 owner Project，即使没有旧文件也创建目标 Workdir；
+- 上一发布版 thread `uploads/outputs` 导入对应 Workdir，持久化的 `/home/gem/user-data/workspace/...` 改写为 `/home/gem/user-data/...`，旧顶层 `uploads/outputs` 路径改写到当前 Workdir；
+- 上一发布版 `base.toml` 与共享 Skill 在同一停机迁移中切换到当前 PostgreSQL 和 Skill source Owner；
 - 迁移在 runtime quiescence 和目标校验后提交数据库，再清理旧源；当前 Project schema 仍有旧 thread 源时按同一目标重试；
 - 未发布的 `ProjectWorkdir`、`FileStorageMaterialization` 与 `workdir_id` 中间 schema 明确拒绝，不执行兼容导入；
 - 新安装直接使用 UserWorkspace 布局，不创建独立 Project schema、Project root 或 Project PVC；
@@ -152,7 +152,7 @@ Conversation 的附件 JSON 只保存文件 ID、文件名、MIME、大小、状
 | 状态读取与同步 Sandbox 创建保留当前 Workdir/runtime scope，并由 provisioner 完成长操作 | 状态读取缺少 Workdir；子 Agent 使用 child scope；冷启动被客户端短 read timeout 中断 | Chat service 状态读取、provisioner client/create endpoint | chat/provisioner unit + deterministic assembled-path E2E | 缺失 Workdir；子 Run 的父 scope；create 只放宽 read timeout | unit 通过；真实冷启动由 PR Runtime System Tests 验证 |
 | API、worker、迁移器与 Sandbox 数据面以固定 `1000:1000` 访问 UserWorkspace | 任一数据面写入者仍以其他身份创建对象，导致 Sandbox 不能原子替换 | Dockerfile、Compose、storage migration、provisioner | 身份契约 unit、迁移 unit 与真实镜像跨进程文件探针 | 删除固定身份或迁移 marker 前失败时拒绝启动 | 通过；完整证据见统一运行身份决定 |
 | 父子 Conversation 使用同一 Workdir，但 runtime 生命周期仍按既有 scope 规则隔离 | 子 Agent 路径错绑或 runtime cleanup 误删文件 | Conversation Workdir service、worker lifecycle、provisioner | execution-tree E2E，验证最终 POSIX 文件和 runtime cleanup | 子 Conversation 指向不同路径；根 Run 终态删除 Workdir 文件 | E2E 契约收集通过；实际父子链路未运行（本地 deterministic provider 不可连接） |
-| v0.7.1 数据迁移只在停机条件满足时执行，并在提交后清理旧源 | 无文件 Conversation 漏迁、迁移期间仍写入、失败后丢源数据 | `storage_migration.py` 与一次性 legacy importer | v0.7.1 schema、文件系统 integration、quiescence proof 与重试 | 空 Conversation、缺少 quiescence、未发布中间 schema、目标冲突、提前删除旧源 | 真实 v0.7.1 schema/文件系统 integration 覆盖有文件、空 Conversation、附件字段收敛和重试；相关 unit 与完整 gate 见迁移基线决定 |
+| 上一发布版 数据迁移只在停机条件满足时执行，并在提交后清理旧源 | 无文件 Conversation 漏迁、迁移期间仍写入、失败后丢源数据 | `storage_migration.py` 与一次性 legacy importer | 上一发布版 schema、文件系统 integration、quiescence proof 与重试 | 空 Conversation、缺少 quiescence、未发布中间 schema、目标冲突、提前删除旧源 | 真实 上一发布版 schema/文件系统 integration 覆盖有文件、空 Conversation、附件字段收敛和重试；相关 unit 与完整 gate 见迁移基线决定 |
 | 个人 Skill 通过 `/home/gem/user-data/agents/skills` 直接属于 UserWorkspace，共享 Skill projection 仍只读 | 个人 Skill 被共享迁移删除或 Sandbox 可写共享 Skill | Skill service、Skill projection、UserWorkspace | 现有 Skill unit/integration/E2E 与 Docker mount inspection | 个人 Skill 被 legacy scan 删除；shared projection 可写；仍生成 `/home/gem/user-data/workspace/agents/skills` | unit 与真实 Docker mount/integration 通过；完整 Agent E2E 未运行（本地 deterministic provider 不可连接） |
 
 旧能力不存在：shipping runtime 与迁移器都不创建、读取、导入或删除独立 `ProjectWorkdir`、`FileStorageMaterialization`、Project host root、Project mount 或 Project PVC；迁移器只保留对未发布中间 schema 的拒绝检查，以及自身的 proof、marker 和 staging 状态。

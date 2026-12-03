@@ -1236,7 +1236,7 @@ CLI 用户想浏览 / 搜索 / 直接检索知识库（不经过 Agent）
 | **11** | **Run 租约过期收敛** | agent_runs, agent_run_attempts, agent_run_requests | **★★★☆☆（后台自愈机制）** |
 | **12** | **Run 运行时清理（runtime_cleanup_pending）** | agent_runs.runtime_cleanup_pending | **★★★☆☆（后台自愈机制）** |
 | **13** | **Run 实时事件流 SSE 推送** | agent_runs.last_event_id | **★★★★★（主流程基础设施）** |
-| **14** | **用户级 Memory 读写** | user_config(enable_memory), agent_runs, conversations, messages | **★★★☆☆（v0.7.2+ 新能力）** |
+| **14** | **用户级 Memory 读写** | user_config(enable_memory), agent_runs, conversations, messages | **★★★☆☆（当前版本+ 新能力）** |
 | **15** | **Agent Call HTTP API** | 同流程一 | ★★★☆☆（外部调用变体） |
 | **16** | **Channel 纯文本消息入口** | 同流程一 | ★★★☆☆（外部调用变体） |
 | **17** | **OIDC 第三方登录** | users, operation_logs | ★★☆☆☆（SSO 登录分支） |

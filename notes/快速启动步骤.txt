@@ -1,7 +1,7 @@
 基于当前仓库（.env 尚未创建、docs 目录为空、Mac 环境），下面给你一份从零到跑起来的完整教程，每步都有明确操作和成功判断标志。
 
 AAP 本地部署教程（Mac / Linux）
-当前仓库版本：v0.7.2（.env.template 里要求 API_KEY_DERIVATION_SECRET 和 SANDBOX_PROVISIONER_TOKEN 必填）
+当前仓库：.env.template 里要求 API_KEY_DERIVATION_SECRET 和 SANDBOX_PROVISIONER_TOKEN 必填
 
 Step 1：准备前置软件
 打开终端，依次确认以下命令可用：
@@ -24,7 +24,7 @@ Step 2：获取并进入项目目录
 
 bash
 
-git clone --branch v0.7.2 --depth 1 https://gitee.com/bylgitees/AAP.git
+git clone --branch main --depth 1 https://gitee.com/bylgitees/AAP.git
 cd AAP
 如果你已经 clone 了：直接 cd 到项目根目录即可。
 

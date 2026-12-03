@@ -24,7 +24,7 @@ git push origin main
 git switch -c docs/improve-guides
 ```
 
-`origin` 指向你的 Fork，`upstream` 指向 `xerrors/AAP`。不要把开发分支直接推送到 `upstream`，也不要在 `main` 上开发。
+`origin` 指向你的 Fork，`upstream` 指向 `bylgithubs/AAP`。不要把开发分支直接推送到 `upstream`，也不要在 `main` 上开发。
 
 如果开发期间 `main` 有更新，只有在出现冲突、CI 明确要求更新，或维护者要求时才同步 `upstream/main`。涉及 rebase 和强制推送时使用 `--force-with-lease`，并先确认该分支没有其他贡献者共同开发。
 

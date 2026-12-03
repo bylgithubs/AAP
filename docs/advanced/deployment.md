@@ -1,6 +1,6 @@
 # 生产部署
 
-本页说明如何用 Docker Compose 部署 AAP、验证服务状态，以及从 v0.7.1 升级到当前 `v0.7.2`。当前版本仍是 Beta，重要数据上线前请先在备份环境演练恢复。
+本页说明如何用 Docker Compose 部署 AAP、验证服务状态，以及从历史版本升级到当前版本。当前版本仍是 Beta，重要数据上线前请先在备份环境演练恢复。
 
 ## 前置条件
 
@@ -62,7 +62,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile all up 
 
 `storage-migrator` 是启动依赖的一部分。迁移器成功后会退出，退出码为 0 是正常结果；API、worker 和 provisioner 会等待它成功。
 
-## 3. 从 v0.7.1 升级
+## 3. 从历史版本升级
 
 升级前安排停机窗口，并在同一时点备份：
 
@@ -73,10 +73,11 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile all up 
 
 备份后至少做一次成套恢复演练。只恢复数据库或只恢复文件卷，会让数据库记录与文件字节不一致。
 
-检出目标版本后，先停止 API、worker 和 provisioner，再运行仓库提供的迁移入口：
+检出目标版本代码后，先停止 API、worker 和 provisioner，再运行仓库提供的迁移入口。AAP 以 `main` 分支为默认发布分支，升级前先拉取最新代码：
 
 ```bash
-git checkout v0.7.2
+git checkout main
+git pull
 bash scripts/migrate-storage.sh \
   --env-file .env.prod \
   -f docker-compose.prod.yml

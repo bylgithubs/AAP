@@ -131,7 +131,7 @@ const goToLogin = () => {
 }
 
 const openDocs = () => {
-  window.open('https://xerrors.github.io/AAP/', '_blank', 'noopener,noreferrer')
+  window.open('https://bylgithubs.github.io/AAP/', '_blank', 'noopener,noreferrer')
 }
 
 const toggleTheme = () => {

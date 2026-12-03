@@ -12,14 +12,14 @@
 
 ## 1. 获取代码
 
-仓库当前默认配置对应 `v0.7.2`。这个版本仍处于 Beta 阶段；用于重要数据前，请先阅读[生产部署与升级](../advanced/deployment.md)中的备份和迁移说明。
+AAP 以 `main` 分支为默认开发与发布分支。用于重要数据前，请先阅读[生产部署与升级](../advanced/deployment.md)中的备份和迁移说明。
 
 ```bash
-git clone --branch v0.7.2 --depth 1 https://gitee.com/bylgitees/AAP.git
+git clone --depth 1 https://gitee.com/bylgitees/AAP.git
 cd AAP
 ```
 
-如果你要参与开发，可以改为克隆 `main`；开发分支的行为可能先于发布版本变化。
+需要参与开发时，直接在 `main` 上工作即可；开发分支的行为可能先于发布版本变化。
 
 ## 2. 初始化环境
 
