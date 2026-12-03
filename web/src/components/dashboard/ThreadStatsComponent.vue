@@ -130,7 +130,7 @@
                 <div class="user-cell">
                   <FallbackAvatar
                     :src="record.avatar"
-                    :default-src="generatePixelAvatar(record.uid)"
+                    :default-src="defaultUserAvatar"
                     :name="record.username"
                     :seed="record.uid"
                     kind="user"
@@ -305,7 +305,7 @@
               <div class="entity-cell">
                 <FallbackAvatar
                   :src="record.user_avatar"
-                  :default-src="generatePixelAvatar(record.uid)"
+                  :default-src="defaultUserAvatar"
                   :name="record.user_deleted ? '已注销用户' : record.username || record.uid"
                   :seed="record.uid"
                   kind="user"
@@ -370,11 +370,14 @@ import { getColorByIndex } from '@/utils/chartColors'
 import { formatNumber } from '@/utils/dashboard'
 import { formatFullDateTime } from '@/utils/time'
 import { generatePixelAvatar } from '@/utils/pixelAvatar'
+import { useDefaultUserAvatar } from '@/utils/defaultAvatar'
 import { useThemeStore } from '@/stores/theme'
 import FallbackAvatar from '@/components/common/FallbackAvatar.vue'
 import DashboardMetricCard from './DashboardMetricCard.vue'
 import DashboardMetricGrid from './DashboardMetricGrid.vue'
 import ThreadDetailDrawer from './ThreadDetailDrawer.vue'
+
+const defaultUserAvatar = useDefaultUserAvatar()
 
 function getCSSVariable(variableName, element = document.documentElement) {
   return getComputedStyle(element).getPropertyValue(variableName).trim()

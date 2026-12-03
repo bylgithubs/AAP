@@ -1,6 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import AppLayout from '@/layouts/AppLayout.vue'
-import BlankLayout from '@/layouts/BlankLayout.vue'
 import { useUserStore } from '@/stores/user'
 import { useAgentStore } from '@/stores/agent'
 import { useRuntimeCapabilitiesStore } from '@/stores/runtimeCapabilities'
@@ -9,19 +8,6 @@ import { sanitizeRedirect } from '@/utils/oidcAutoStart'
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
-    {
-      path: '/',
-      name: 'main',
-      component: BlankLayout,
-      children: [
-        {
-          path: '',
-          name: 'Home',
-          component: () => import('../views/HomeView.vue'),
-          meta: { keepAlive: true, requiresAuth: false }
-        }
-      ]
-    },
     {
       path: '/login',
       name: 'login',
@@ -41,7 +27,7 @@ const router = createRouter({
       meta: { requiresAuth: true }
     },
     {
-      path: '/agent',
+      path: '/',
       name: 'AgentMain',
       component: AppLayout,
       children: [
@@ -58,6 +44,14 @@ const router = createRouter({
           meta: { keepAlive: true, requiresAuth: true }
         }
       ]
+    },
+    {
+      path: '/agent',
+      redirect: '/'
+    },
+    {
+      path: '/agent/:thread_id',
+      redirect: (to) => `/${to.params.thread_id}`
     },
     {
       path: '/workspace',
@@ -211,10 +205,10 @@ router.beforeEach(async (to) => {
       if (!agentStore.isInitialized) {
         await agentStore.initialize()
       }
-      return '/agent'
+      return '/'
     } catch (error) {
       console.error('获取智能体信息失败:', error)
-      return '/agent'
+      return '/'
     }
   }
 
@@ -225,10 +219,10 @@ router.beforeEach(async (to) => {
       if (!agentStore.isInitialized) {
         await agentStore.initialize()
       }
-      return '/agent'
+      return '/'
     } catch (error) {
       console.error('获取智能体信息失败:', error)
-      return '/agent'
+      return '/'
     }
   }
 

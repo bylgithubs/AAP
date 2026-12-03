@@ -20,6 +20,8 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { getAvatarFallbackStyle, getAvatarInitials } from '@/utils/pixelAvatar'
+import { useInfoStore } from '@/stores/info'
+import { DEFAULT_USER_AVATAR } from '@/utils/defaultAvatar'
 
 const props = defineProps({
   src: {
@@ -62,12 +64,18 @@ const props = defineProps({
   }
 })
 
+const infoStore = useInfoStore()
 const failedImageCount = ref(0)
+
+const userBrandAvatar = computed(() => infoStore.organization?.avatar || DEFAULT_USER_AVATAR)
 
 const imageCandidates = computed(() => {
   const candidates = [props.src, props.defaultSrc]
     .map((value) => String(value || '').trim())
     .filter(Boolean)
+  if (props.kind === 'user') {
+    candidates.push(userBrandAvatar.value)
+  }
   return [...new Set(candidates)]
 })
 

@@ -153,9 +153,12 @@ onUnmounted(() => {
 const route = useRoute()
 const router = useRouter()
 
+const agentRouteNames = ['AgentComp', 'AgentCompWithThreadId']
+const isAgentRoute = computed(() => agentRouteNames.includes(route.name))
+
 const activeTaskCount = computed(() => activeCountRef.value || 0)
 const activeConversationThreadId = computed(() => {
-  return route.path.startsWith('/agent') ? currentThreadId.value : null
+  return isAgentRoute.value ? currentThreadId.value : null
 })
 const organizationName = computed(() => {
   return infoStore.organization.name || infoStore.branding.name || 'AAP'
@@ -166,7 +169,7 @@ const mainList = computed(() => {
   const items = [
     {
       name: '新建对话',
-      path: '/agent',
+      path: '/',
       icon: MessageCirclePlus,
       activeIcon: MessageCirclePlus,
       action: true,
@@ -348,7 +351,7 @@ const handleDeleteProject = async (projectId) => {
 watch(
   () => [route.path, route.params.thread_id],
   () => {
-    if (!route.path.startsWith('/agent')) return
+    if (!isAgentRoute.value) return
     if (threadCreationInFlight.value) return
     const threadId = typeof route.params.thread_id === 'string' ? route.params.thread_id : null
     chatThreadsStore.setCurrentThreadId(threadId)

@@ -341,7 +341,7 @@
           <span class="file-creator">
             <FallbackAvatar
               :src="row.created_by_avatar"
-              :default-src="generatePixelAvatar(row.created_by)"
+              :default-src="defaultUserAvatar"
               :name="row.created_by_name || row.created_by"
               :seed="row.created_by"
               kind="user"
@@ -1413,7 +1413,9 @@ import ChunkParamsConfig from '@/components/ChunkParamsConfig.vue'
 import FileBrowserTable from '@/components/common/FileBrowserTable.vue'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
 import FallbackAvatar from '@/components/common/FallbackAvatar.vue'
-import { generatePixelAvatar } from '@/utils/pixelAvatar'
+import { useDefaultUserAvatar } from '@/utils/defaultAvatar'
+
+const defaultUserAvatar = useDefaultUserAvatar()
 </script>
 
 <style scoped lang="less">

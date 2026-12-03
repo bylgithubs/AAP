@@ -290,6 +290,7 @@ import {
 } from '@lucide/vue'
 import { tryAutoStartOIDC, sanitizeRedirect } from '@/utils/oidcAutoStart'
 import { MIN_PASSWORD_LENGTH } from '@/utils/passwordValidation'
+import { useDefaultUserAvatar } from '@/utils/defaultAvatar'
 
 const router = useRouter()
 const route = useRoute()
@@ -298,9 +299,7 @@ const infoStore = useInfoStore()
 const agentStore = useAgentStore()
 
 // 品牌展示数据
-const brandLogo = computed(() => {
-  return infoStore.organization?.logo || ''
-})
+const brandLogo = useDefaultUserAvatar()
 const brandOrgName = computed(() => {
   return infoStore.organization?.name?.trim() || ''
 })
@@ -458,10 +457,10 @@ const handleLogin = async () => {
       // 统一跳转到聊天页面（管理员与普通用户共享同一聊天界面）
       try {
         await agentStore.initialize()
-        router.push('/agent')
+        router.push('/')
       } catch (error) {
         console.error('获取智能体信息失败:', error)
-        router.push('/agent')
+        router.push('/')
       }
     } else {
       // 跳转到其他预设的路径

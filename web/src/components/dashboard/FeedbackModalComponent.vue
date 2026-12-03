@@ -21,7 +21,7 @@
           <div class="user-info">
             <FallbackAvatar
               :src="feedback.avatar"
-              :default-src="getFeedbackDefaultAvatarSrc(feedback)"
+              :default-src="defaultUserAvatar"
               :name="feedback.username"
               :seed="feedback.uid || feedback.username"
               kind="user"
@@ -124,8 +124,10 @@ import { message } from 'ant-design-vue'
 import { LikeOutlined, DislikeOutlined, ClockCircleOutlined } from '@ant-design/icons-vue'
 import { dashboardApi } from '@/apis/dashboard_api'
 import { formatFullDateTime } from '@/utils/time'
-import { generatePixelAvatar } from '@/utils/pixelAvatar'
+import { useDefaultUserAvatar } from '@/utils/defaultAvatar'
 import FallbackAvatar from '@/components/common/FallbackAvatar.vue'
+
+const defaultUserAvatar = useDefaultUserAvatar()
 
 // 常量配置
 const CONFIG = {
@@ -220,9 +222,6 @@ const loadFeedbacks = async () => {
     loadingFeedbacks.value = false
   }
 }
-
-const getFeedbackDefaultAvatarSrc = (feedback) =>
-  feedback.uid ? generatePixelAvatar(feedback.uid) : ''
 
 // 格式化完整日期
 const formatFullDate = (dateString) => formatFullDateTime(dateString)

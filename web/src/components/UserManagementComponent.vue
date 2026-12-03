@@ -76,7 +76,7 @@
                   <div class="user-table-cell">
                     <FallbackAvatar
                       :src="record.avatar"
-                      :default-src="getUserDefaultAvatarSrc(record)"
+                      :default-src="defaultUserAvatar"
                       :name="record.username"
                       :seed="record.uid || record.username"
                       kind="user"
@@ -260,10 +260,11 @@ import { authApi, departmentApi } from '@/apis'
 import { Plus, SquarePen, Trash2, User, UserLock, UserStar, RefreshCw, Search } from '@lucide/vue'
 import { formatDateTime } from '@/utils/time'
 import { isPasswordLongEnough, MIN_PASSWORD_LENGTH } from '@/utils/passwordValidation'
-import { generatePixelAvatar } from '@/utils/pixelAvatar'
+import { useDefaultUserAvatar } from '@/utils/defaultAvatar'
 import FallbackAvatar from '@/components/common/FallbackAvatar.vue'
 
 const userStore = useUserStore()
+const defaultUserAvatar = useDefaultUserAvatar()
 
 const columns = [
   { title: '用户', key: 'user', width: '26%' },
@@ -437,8 +438,6 @@ watch(
 
 // 格式化时间显示
 const formatTime = (timeStr) => formatDateTime(timeStr)
-
-const getUserDefaultAvatarSrc = (user) => (user.uid ? generatePixelAvatar(user.uid) : '')
 
 const isUserDeleteDisabled = (user) =>
   user.id === userStore.userId ||
